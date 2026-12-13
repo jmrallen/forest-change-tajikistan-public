@@ -1915,6 +1915,7 @@ create_rd_controls_table <- function(rd_ctrl, specs, d_est = 3, se_label = "Hexb
     "Column (1) reproduces the baseline estimates. Columns (2)--(5) include one ",
     "time-invariant pixel covariate at a time, and column (6) includes all four, ",
     "following \\citet{calonico_regression_2019}. ",
+    "Our findings that the effect of conflict on forest vegetation is larger in unmanaged commons than private land and that managed commons have a substantially mitigated effect relative to unmanaged commons is consistent across specifications. "
     "Distances are in km to the nearest large river and the nearest village. ",
     "Standard errors are in parentheses, clustered using 5\\,km hexbins. ",
     "\\mbox{*** $p<0.01$, ** $p<0.05$, * $p<0.10$.}}\n",
