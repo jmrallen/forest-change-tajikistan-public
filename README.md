@@ -29,11 +29,7 @@ Rscript -e 'if (!requireNamespace("renv", quietly = TRUE)) install.packages("ren
 ```
 This reads renv.lock and installs every package (including synthdid, which is GitHub-only) at the exact version used for the paper.
 
-3) Set `eval_gate` to `FALSE` so the pipeline skips the sections that build the panel from private/raw data, and instead reads it directly from ./assets/panel.rds
-```bash
-sed -i 's/eval_gate <- TRUE/eval_gate <- FALSE/' scripts/analysis.Rmd
-```
-(On Windows PowerShell: `(Get-Content scripts/analysis.Rmd) -replace 'eval_gate <- TRUE', 'eval_gate <- FALSE' | Set-Content scripts/analysis.Rmd`)
+3) Ensure that `eval_gate` to `FALSE` so the pipeline skips the sections that build the panel from private/raw data, and instead reads it directly from ./assets/panel.rds. This is the default.
 
 4) Render the notebook from the command line
 ```bash
