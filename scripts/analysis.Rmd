@@ -1,0 +1,5208 @@
+---
+title: "analysis"
+author: "Jeremy Allen"
+date: "2026-03-13"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1 Setup
+
+```{r, libraries}
+library(here)
+library(terra)
+library(sf)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(clue)
+library(viridis)
+library(deldir)
+library(whitebox) # For hydrological analysis
+library(lwgeom) # For linestring extraction
+library(fixest)
+library(data.table)
+library(WeightIt) # For weighting
+library(synthdid) # For synthetic controls
+library(knitr)
+library(kableExtra) # For latex tables
+library(cobalt)
+library(estimatr) # For RD SE estimation
+library(purrr) # Coefficient extraction
+library(rdrobust)
+library(broom)
+library(gstat) # For empirical semivariogram
+library(sp)
+library(modelsummary)
+library(MethComp) # For orthogonal (Deming) regression
+library(tibble)
+library(patchwork) # For multi-part RD plot
+library(cowplot) # For get_legend()/plot_grid() in the robustness panel
+```
+
+```{r, working-directory}
+wd <- here() # Root folder (GitHub)
+eval_gate <- TRUE # Set to FALSE for remote replication
+# Define gate function
+run_if <- function(expr, gate = eval_gate) {
+  if (gate) {
+    force(expr)
+  }
+}
+```
+
+```{r, id-relabel-helpers}
+# Relabels pixel_id and hex_id before the panel is exported to remove raster cell numbers (see 2.7)
+relabel_ids <- function(v) {
+  lv <- sort(unique(v))
+  sample.int(length(lv))[match(v, lv)]
+}
+```
+
+```{r, start-time}
+start_time <- Sys.time()
+```
+
+```{r, load-assets}
+run_if({
+wd_1 <- "F:\\forest-change-tajikistan" 
+
+# 1) Raster
+
+# Load in Landsat forest NDVI data
+forest_NDVI_folder_path <- file.path(wd_1, 'assets', 'analysis', 'landsat-VI', 'forest-NDVI')
+forest_NDVI_raster_files <- list.files(forest_NDVI_folder_path, pattern = "\\.tif$", full.names = TRUE)
+forest_NDVI_raster_years <- sub("^(\\d{4}).*$", "\\1", basename(forest_NDVI_raster_files))
+forest_NDVI_raster_images <- terra::rast(forest_NDVI_raster_files)
+names(forest_NDVI_raster_images) <- paste0("ndvi_", forest_NDVI_raster_years)
+
+# Count non-NA NDVI observations per pixel across years
+ndvi_count_rast <- app(forest_NDVI_raster_images, fun = function(x) sum(!is.na(x)))
+names(ndvi_count_rast) <- "ndvi_count"
+
+# Load in Landsat acquisition date
+acquisition_files <- list.files(file.path(wd_1, 'assets', 'analysis', "landsat-VI", "forest-date"), pattern = "\\.tif$", full.names = TRUE)
+acq_images <- terra::rast(acquisition_files)
+acq_images_reproj <- terra::project(acq_images, forest_NDVI_raster_images[[10]]) # Use the tenth image in the Landsat NDVI raster stack as reference for the reprojection
+acq_images_years <- sub("^(\\d{4}).*$", "\\1", basename(acquisition_files))
+names(acq_images_reproj) <- paste0("acq_", acq_images_years)
+   
+# Load in Landsat NDWI for agricultural areas
+NDWI_files <- list.files(file.path(wd_1, 'assets', 'analysis', "landsat-VI", "agriculture-NDWI"), pattern = "\\.tif$", full.names = TRUE)
+NDWI_images <- terra::rast(NDWI_files)
+NDWI_images_reproj <- terra::project(NDWI_images, forest_NDVI_raster_images[[10]]) # Use the tenth image in the Landsat NDVI raster stack as reference for the reprojection
+NDWI_images_years <- sub("^(\\d{4}).*$", "\\1", basename(NDWI_files))
+names(NDWI_images_reproj) <- paste0("acq_", NDWI_images_years)
+
+# Load in forest MSAVI raster
+msavi_folder_path <- file.path(wd_1, 'assets', 'analysis', 'landsat-VI', 'forest-MSAVI')
+
+msavi_raster_files <- list.files(msavi_folder_path, pattern = "\\.tif$", full.names = TRUE)
+
+msavi_raster_years <- sub("^(\\d{4}).*$", "\\1", basename(msavi_raster_files))
+
+msavi_raster_images <- terra::rast(msavi_raster_files)
+
+msavi_raster_images <- terra::project(msavi_raster_images, forest_NDVI_raster_images[[10]])
+
+names(msavi_raster_images) <- paste0("msavi_", msavi_raster_years)
+
+# Baseline forest
+baseline_forest <- terra::rast(file.path(wd_1, "classification", "predicted_mosaic", "predicted_binary.tif"))
+forest_30m <- aggregate(baseline_forest, fact = 30, fun = mean, na.rm = TRUE)
+forest_30m <- terra::project(forest_30m, forest_NDVI_raster_images[[10]])
+
+# DEM
+dem <- terra::rast(file.path(wd_1, "assets\\analysis\\dem.tif"))
+ls_proj <- forest_NDVI_raster_images[[10]] # Get projection details of Landsat NDVI
+buffer <- 50000  # Create a 50 km buffer 
+ls_ext <- terra::ext(ls_proj)
+ls_ext_expanded <- terra::ext( # Add buffer to extent
+  xmin(ls_ext) - buffer,
+  xmax(ls_ext) + buffer,
+  ymin(ls_ext) - buffer,
+  ymax(ls_ext) + buffer
+)
+ls_proj_expanded <- ls_proj # Copy Landsat projection information over
+terra::ext(ls_proj_expanded) <- ls_ext_expanded # Assign the expanded projection
+dem <- terra::project(dem, ls_proj_expanded)
+    
+# 2) Vector
+border <- sf::st_read(here("assets", "TJK_AFG_border.gpkg"))
+AOI <- sf::st_read(here("assets", "AOI.gpkg"))
+
+# Afghanistan and Tajikistan places (OSM)
+afg_places <- sf::st_read(here("assets", "afg_places.gpkg"))
+tjk_places <- sf::st_read(here("assets", "tjk_places.gpkg"))
+
+# Border buffer delineating countries (see classification.Rmd, section 2)
+border_buffer <- sf::st_read(here("assets", "border_buffer10km.gpkg"))
+
+leskhoz <- sf::st_read(file.path(wd_1, "assets\\analysis\\leskhoz.gpkg"))
+leskhoz$id <- 1 # Update ID to not be NA
+
+tenure <- sf::st_read(file.path(wd_1, "assets\\analysis\\tenure.gpkg"))
+tenure$id <- 1 # Update ID to not be NA
+
+buildings <- sf::st_read(here("assets", "buildings.gpkg"))
+buildings$id <- 1 # Update ID to not be NA
+
+shrine <- sf::st_read(here("assets", "shrine.gpkg"))
+shrine <- sf::st_transform(shrine, crs = sf::st_crs("EPSG:32642")) # Reproject to EPSG:32642
+shrine$id <- 1 # Update ID to not be NA
+
+# 3) Climate
+
+# Load in ERA5 temperature data, reprojected to the Landsat grid
+era5temp_folder_path <- here('assets', 'era5_winterTemp', 'ERA5_winterTemp')
+era5temp_raster_files <- list.files(era5temp_folder_path, pattern = "\\.tif$", full.names = TRUE)
+era5temp_raster_years <- sub("^(\\d{4}).*$", "\\1", basename(era5temp_raster_files))
+era5temp_raster_images <- terra::rast(era5temp_raster_files)
+era5temp_raster_images_reproj <- terra::project(era5temp_raster_images, forest_NDVI_raster_images[[10]]) # Use the tenth image in the Landsat NDVI stack as the reprojection reference
+names(era5temp_raster_images_reproj) <- paste0("temp_", era5temp_raster_years)
+
+# Load in ERA5 precipitation data, reprojected to the Landsat grid
+era5precip_folder_path <- here('assets', 'era5_annualPrecip', 'ERA5_precip')
+era5precip_raster_files <- list.files(era5precip_folder_path, pattern = "\\.tif$", full.names = TRUE)
+era5precip_raster_years <- sub("^(\\d{4}).*$", "\\1", basename(era5precip_raster_files))
+era5precip_raster_images <- terra::rast(era5precip_raster_files)
+era5precip_raster_images_reproj <- terra::project(era5precip_raster_images, forest_NDVI_raster_images[[10]]) # Use the tenth image in the Landsat NDVI stack as the reprojection reference
+names(era5precip_raster_images_reproj) <- paste0("precip_", era5precip_raster_years)
+})
+```
+
+# 2 Process variables
+
+```{r, calculate-distance}
+run_if({
+# Create blank raster with the same crs, extent and res. as Landsat 
+blank_rast <- terra::rast(crs = terra::crs(forest_NDVI_raster_images[[10]]),
+                          extent = terra::ext(forest_NDVI_raster_images[[10]]),
+                          resolution = terra::res(forest_NDVI_raster_images[[10]])) 
+
+# Calculate tenure boundary distance 
+tenure_lines <- st_boundary(tenure)
+tenure_line_dist <- terra::distance(blank_rast, tenure_lines)
+tenure_line_dist <- terra::project(tenure_line_dist, blank_rast)
+
+# Calculate shrine boundary distance
+shrine_dist <- terra::distance(blank_rast, shrine)
+shrine_dist <- terra::project(shrine_dist, blank_rast)
+})
+```
+
+## 2.1 Village pair delineation
+
+```{r, village-matching}
+run_if({
+# 1) Extract village coordinates
+afg_coords <- st_coordinates(afg_places)
+tjk_coords <- st_coordinates(tjk_places)
+coords <- rbind(afg_coords, tjk_coords) # Combine coordinates
+coords_sf <- st_sfc(lapply(1:nrow(coords), function(i) st_point(coords[i, ])), crs = 32642) # Convert to geometry vector
+coords_sf <- coords_sf[lengths(st_intersects(coords_sf, st_as_sf(AOI))) > 0] # Extract coordinates that intersect with AOI 
+coords_sf <- st_sf(geometry = coords_sf) # Convert sfc to sf
+coords_sf <- st_join(coords_sf, border_buffer[, "country"], join = st_intersects)
+
+# 2) Spatial clustering with k-means
+coords_df <- data.frame(st_coordinates(coords_sf))
+village_centres <- readRDS(here("assets", "village_centres.rds")) # Saved centres, so the clustering is reproducible
+km_res <- kmeans(coords_df, centers = village_centres)
+coords_df$cluster <- km_res$cluster
+plot(coords_df[,1:2], col=coords_df$cluster+1, main="K-means")
+clusters_sf <- st_as_sf(coords_df, coords = c("X", "Y"), crs = 32642) # Convert clusters to SF
+
+# 3) Match Afghanistan
+afg_idx <- which(coords_sf$country == "Afghanistan") # Extract index for cluster assignment
+coords_sf_afg <- coords_sf %>% filter(country == "Afghanistan")
+coords_sf_afg$cluster <- coords_df$cluster[afg_idx] # Index assignment
+afg_seeds_sf <- st_sf(cluster = coords_sf_afg$cluster, geometry = st_geometry(coords_sf_afg)) # Get cluster seed geometries
+afg_coordsMatrix <- st_coordinates(coords_sf_afg) # Convert to matrix
+afg_tesselation <- deldir(afg_coordsMatrix[,1],afg_coordsMatrix[,2])
+
+# Extract the geometry for each tessellation tile
+afg_geom_list <- afg_tesselation %>%
+              tile.list() %>% # Convert the tessellation to tiles
+              lapply(function(tile) { # Extract the geometry for each item of the list using an anon function
+                coords <- cbind(tile[[3]], tile[[4]])
+                coords_closed <- rbind(coords, coords[1,])
+                poly <- st_polygon(list(coords_closed))
+                st_sfc(poly, crs = st_crs(afg_places))
+                return(poly)
+              }) 
+afg_sf <- st_sf(geometry = st_sfc(afg_geom_list), crs = st_crs(afg_places)) # Convert to SF and set CRS
+afg_sf <- afg_sf %>% mutate(id = paste0("A", row_number())) # Add ID column to rows
+afg_sf <- st_join(afg_sf, afg_places, join = st_intersects, left = TRUE) # Add village names
+nearest_idx <- st_nearest_feature(afg_sf, afg_seeds_sf)
+afg_sf$cluster <- afg_seeds_sf$cluster[nearest_idx]
+afg_tess_clip <- st_intersection(afg_sf, (border_buffer[border_buffer$country == "Afghanistan", ]))
+
+# Merge polygons by cluster number
+afg_tess_merged <- afg_tess_clip %>%
+  group_by(cluster) %>%
+  summarize(
+    geometry = st_union(geometry), 
+    id = first(id),  # Take first ID
+    village_name = first(FIRST_name),  # Take first name
+    pop = sum(FIRST_popu),
+    country = first(country),
+    .groups = "drop"
+    )
+
+# 4) Match Tajikistan
+tjk_idx <- which(coords_sf$country == "Tajikistan")
+coords_sf_tjk <- coords_sf %>% filter(country == "Tajikistan")
+coords_sf_tjk$cluster <- coords_df$cluster[tjk_idx]
+tjk_seeds_sf <- st_sf(cluster = coords_sf_tjk$cluster, geometry = st_geometry(coords_sf_tjk))
+
+tjk_coordsMatrix <- st_coordinates(coords_sf_tjk)
+tjk_tesselation <- deldir(tjk_coordsMatrix[,1], tjk_coordsMatrix[,2])
+
+tjk_geom_list <- tjk_tesselation %>%
+  tile.list() %>%
+  lapply(function(tile) {
+    coords <- cbind(tile[[3]], tile[[4]])
+    coords_closed <- rbind(coords, coords[1,])
+    poly <- st_polygon(list(coords_closed))
+    return(poly)
+  })
+
+tjk_sf <- st_sf(geometry = st_sfc(tjk_geom_list), crs = st_crs(tjk_places))
+tjk_sf <- tjk_sf %>% mutate(id = paste0("T", row_number()))
+tjk_sf <- st_join(tjk_sf, tjk_places, join = st_intersects, left = TRUE)
+
+nearest_idx <- st_nearest_feature(tjk_sf, tjk_seeds_sf)
+tjk_sf$cluster <- tjk_seeds_sf$cluster[nearest_idx]
+
+tjk_tess_clip <- st_intersection(tjk_sf, border_buffer[border_buffer$country == "Tajikistan", ])
+
+tjk_tess_merged <- tjk_tess_clip %>%
+  group_by(cluster) %>%
+  summarize(
+    geometry     = st_union(geometry),
+    id           = first(id),
+    village_name = first(FIRST_name),
+    pop          = sum(FIRST_popu, na.rm = TRUE),
+    country      = first(country),
+    .groups      = "drop"
+  )
+})
+```
+
+```{r, village-merge}
+run_if({
+# 1) Build centroids for all clusters on both sides
+afg_all_sf <- afg_tess_merged %>% st_centroid()
+tjk_all_sf <- tjk_tess_merged %>% st_centroid()
+
+n_afg <- nrow(afg_all_sf)
+n_tjk <- nrow(tjk_all_sf)
+n_min <- min(n_afg, n_tjk)
+n_max <- max(n_afg, n_tjk)
+
+# 2) Full distance matrix — rows = AFG, cols = TJK
+dist_mat <- st_distance(afg_all_sf, tjk_all_sf) %>%
+  units::drop_units() %>%
+  as.matrix()
+
+if (n_afg <= n_tjk) {
+  # AFG on rows, TJK on columns — direct solve
+  matching_raw <- as.integer(solve_LSAP(dist_mat))
+  remap <- data.frame(
+    old_cluster = tjk_all_sf$cluster[matching_raw],
+    new_cluster = afg_all_sf$cluster
+  )
+} else {
+  # More AFG than TJK — transpose so TJK is on rows
+  matching_raw <- as.integer(solve_LSAP(t(dist_mat)))
+  remap <- data.frame(
+    old_cluster = tjk_all_sf$cluster,
+    new_cluster = afg_all_sf$cluster[matching_raw]
+  )
+}
+
+# Verify 1:1 — both should return 0 rows
+remap %>% count(old_cluster) %>% filter(n > 1)
+remap %>% count(new_cluster) %>% filter(n > 1)
+
+tjk_tess_merged <- tjk_tess_merged %>%
+  left_join(remap, by = c("cluster" = "old_cluster")) %>%
+  mutate(cluster = coalesce(new_cluster, cluster)) %>%
+  dplyr::select(-new_cluster)
+
+# 3) Ensure every cluster number appears exactly once per country
+if (n_afg != n_tjk) {
+  
+  # Which side is larger?
+  if (n_afg > n_tjk) {
+    matched_clusters <- unique(tjk_tess_merged$cluster)  # TJK defines the matched set
+    surplus_sf  <- afg_tess_merged %>% filter(!cluster %in% matched_clusters) %>% st_centroid()
+    matched_sf  <- afg_tess_merged %>% filter(cluster %in% matched_clusters) %>% st_centroid()
+    
+    # For each surplus AFG cluster, find nearest matched AFG cluster
+    nn <- st_nearest_feature(surplus_sf, matched_sf)
+    surplus_remap <- data.frame(
+      old_cluster = surplus_sf$cluster,
+      new_cluster = matched_sf$cluster[nn]
+    )
+    afg_tess_merged <- afg_tess_merged %>%
+      left_join(surplus_remap, by = c("cluster" = "old_cluster")) %>%
+      mutate(cluster = coalesce(new_cluster, cluster)) %>%
+      dplyr::select(-new_cluster) %>%
+      group_by(cluster) %>%
+      summarize(
+        geometry     = st_union(geometry),
+        id           = first(id),
+        village_name = first(village_name),
+        pop          = sum(pop, na.rm = TRUE),
+        country      = first(country),
+        .groups      = "drop"
+      )
+  } else {
+    # Mirror for TJK surplus
+    matched_clusters <- unique(afg_tess_merged$cluster)
+    surplus_sf  <- tjk_tess_merged %>% filter(!cluster %in% matched_clusters) %>% st_centroid()
+    matched_sf  <- tjk_tess_merged %>% filter(cluster %in% matched_clusters) %>% st_centroid()
+    
+    nn <- st_nearest_feature(surplus_sf, matched_sf)
+    surplus_remap <- data.frame(
+      old_cluster = surplus_sf$cluster,
+      new_cluster = matched_sf$cluster[nn]
+    )
+    tjk_tess_merged <- tjk_tess_merged %>%
+      left_join(surplus_remap, by = c("cluster" = "old_cluster")) %>%
+      mutate(cluster = coalesce(new_cluster, cluster)) %>%
+      dplyr::select(-new_cluster) %>%
+      group_by(cluster) %>%
+      summarize(
+        geometry     = st_union(geometry),
+        id           = first(id),
+        village_name = first(village_name),
+        pop          = sum(pop, na.rm = TRUE),
+        country      = first(country),
+        .groups      = "drop"
+      )
+  }
+}
+
+# 4) Rebuild IDs and combine
+afg_tess_merged <- afg_tess_merged %>% mutate(id = paste0("A", row_number()))
+tjk_tess_merged <- tjk_tess_merged %>% mutate(id = paste0("T", row_number()))
+combined_tess <- bind_rows(afg_tess_merged, tjk_tess_merged)
+table(table(combined_tess$cluster))  # Verify that every cluster appears exactly twice (once per country), should show only 2 in the first row
+
+# 5) Plot 
+tessalation_plot <- ggplot(data = combined_tess) +
+  geom_sf(aes(fill = cluster), color = "white", size = 0.2) +   # Fill by cluster, outline in white
+  scale_fill_viridis(option = "turbo") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+ggsave(here("figures", "village_tesselation.png"), tessalation_plot, dpi = 600)
+})
+```
+
+## 2.2 Village irrigation
+
+```{r, village-NDWI}
+run_if({
+# 1) Extract mean NDWI per village polygon per year
+villages_sv <- vect(combined_tess) # Convert sf to SpatVector for terra compatibility
+
+# Extract fun = mean averages all pixels within each polygon
+ndwi_extracted <- terra::extract(
+  NDWI_images_reproj,
+  villages_sv,
+  fun     = mean,
+  na.rm   = TRUE,
+  bind    = FALSE  # returns a plain data frame with ID column
+)
+
+# 2) Attach village IDs and reshape to long
+ndwi_village <- ndwi_extracted %>%
+  as_tibble() %>%
+  mutate(id = combined_tess$id[ID]) %>%   # attach character village id
+  dplyr::select(-ID) %>%
+  pivot_longer(
+    cols         = starts_with("acq_"),
+    names_to     = "year",
+    names_prefix = "acq_",
+    values_to    = "ndwi_mean"
+  ) %>%
+  mutate(
+    year    = as.integer(year),
+    country = combined_tess$country[match(id, combined_tess$id)]
+  ) %>%
+  dplyr::select(id, country, year, ndwi_mean)
+
+# 3) Sanity checks
+nrow(ndwi_village)  # should be 128 villages × 36 years = 4,608
+glimpse(ndwi_village)
+
+# How many villages have complete data?
+ndwi_village %>%
+  group_by(id) %>%
+  summarise(n_missing = sum(is.na(ndwi_mean))) %>%
+  count(n_missing) %>%
+  print()
+
+# Check one village across years
+ndwi_village %>%
+  filter(id == "A1") %>%
+  print(n = 36)
+
+# 4) Rasterize NDWI village means
+years_ndwi <- sort(unique(ndwi_village$year))
+
+ndwi_layers <- lapply(years_ndwi, function(yr) {
+  # Join that year's NDWI means onto the village polygons
+  villages_yr <- combined_tess %>%
+    left_join(
+      ndwi_village %>% dplyr::filter(year == yr) %>%
+        dplyr::select(id, ndwi_mean),
+      by = "id"
+    )
+  # Rasterize using blank_rast as template
+  r <- rasterize(vect(villages_yr), blank_rast, field = "ndwi_mean")
+  names(r) <- paste0("ndwi_", yr)
+  r
+})
+
+# Combine into a single multi-layer SpatRaster
+ndwi_rast <- do.call(c, ndwi_layers)
+
+# Verify names follow the convention
+names(ndwi_rast)  # should be ndwi_1988, ndwi_1989, ..., ndwi_2023
+})
+```
+
+## 2.3 Watershed delineation 
+
+```{r, watershed-delineation}
+run_if({
+# 1) Pre-process DEM
+dem_wbt_path <- file.path(wd_1, "assets/analysis/dem_wbt.tif")
+writeRaster(dem, dem_wbt_path, 
+            datatype  = "FLT4S",  
+            gdal      = c("COMPRESS=DEFLATE", "PREDICTOR=1"),
+            overwrite = TRUE)
+
+# Fill single-cell pits, then breach depressions (more hydrologically correct than fill alone)
+wbt_breach_depressions_least_cost(
+  dem    = dem_wbt_path,
+  output = file.path(wd_1, "analysis/dem_breached.tif"),
+  dist   = 5,        # max breach distance in cells
+  fill   = TRUE
+)
+
+wbt_fill_depressions(
+  dem    = file.path(wd_1, "assets/analysis/dem_breached.tif"),
+  output = file.path(wd_1, "assets/analysis/dem_filled.tif")
+)
+
+# 2) Flow direction and accumulation, using the D8 method
+wbt_d8_pointer(
+  dem = file.path(wd_1, "assets/analysis/dem_filled.tif"),
+  output = file.path(wd_1, "assets/analysis/flow_dir.tif")
+)
+
+# Flow accumulation
+wbt_d8_flow_accumulation(
+  input  = file.path(wd_1, "assets/analysis/dem_filled.tif"),
+  output = file.path(wd_1, "assets/analysis/flow_acc.tif")
+)
+
+# 3) Extract stream networks above and below a flow accumulation threshold
+wbt_extract_streams(
+  flow_accum = file.path(wd_1, "assets/analysis/flow_acc.tif"),
+  output     = file.path(wd_1, "analysis/streams_small.tif"),
+  threshold  = 100
+)
+# Extract large streams (Panj, Ghunt, and Shokhdara rivers) to mask out separately: these are heavily sedimented and not the kind of natural irrigation source (springs) that watershed size is meant to proxy
+wbt_extract_streams(
+  flow_accum = file.path(wd_1, "assets/analysis/flow_acc.tif"),
+  output     = file.path(wd_1, "analysis/streams_large.tif"),
+  threshold  = 500000  
+)
+
+# Convert small stream raster to vector
+wbt_raster_streams_to_vector(
+  streams = file.path(wd_1, "assets/analysis/streams_small.tif"),
+  d8_pntr = file.path(wd_1, "assets/analysis/flow_dir.tif"),
+  output  = file.path(wd_1, "assets/analysis/streams_small.shp")
+)
+
+# Convert large stream raster to vector
+wbt_raster_streams_to_vector(
+  streams = file.path(wd_1, "assets/analysis/streams_large.tif"),
+  d8_pntr = file.path(wd_1, "assets/analysis/flow_dir.tif"),
+  output  = file.path(wd_1, "assets/analysis/streams_large.shp")
+)
+
+streams_sf_small <- st_read(file.path(wd_1, "assets/analysis/streams_small.shp")) %>% st_set_crs(32642)
+streams_sf_large <- st_read(file.path(wd_1, "assets/analysis/streams_large.shp")) %>% st_set_crs(32642)
+
+# Mask out 250 m buffers around large streams
+streams_large_buffer <- st_buffer(streams_sf_large, dist = 250)
+streams_large_union <- st_union(streams_large_buffer)
+streams_sf_masked <- st_difference(streams_sf_small, streams_large_union)
+
+# 4) Extract pour points for village
+stream_endpoints <- streams_sf_masked %>%
+  mutate(geometry = st_endpoint(geometry)) %>%  # extract last node of each line
+  st_cast("POINT") %>%
+  mutate(
+    X = st_coordinates(geometry)[, 1],
+    Y = st_coordinates(geometry)[, 2]
+  )
+
+# Join endpoints to the village
+endpoints_in_village <- st_join(stream_endpoints, combined_tess, join = st_within)
+
+flow_acc_r <- rast(file.path(wd_1, "assets/analysis/flow_acc.tif"))
+
+pour_points <- endpoints_in_village %>%
+  filter(!is.na(id)) %>%
+  mutate(flow_acc = terra::extract(flow_acc_r, .)[, 2]) %>%
+  filter(!is.na(flow_acc)) %>%          # drop points that fall outside the raster extent
+  group_by(id) %>%
+  slice_max(order_by = flow_acc, n = 200, with_ties = FALSE) %>%  # top 200 streams per village
+  ungroup()
+
+# 5) Write and snap
+st_write(pour_points, file.path(wd_1, "assets/analysis/pour_points.shp"), delete_dsn = TRUE)
+
+wbt_snap_pour_points(
+  pour_pts   = file.path(wd_1, "assets/analysis/pour_points.shp"),
+  flow_accum = file.path(wd_1, "assets/analysis/flow_acc.tif"),
+  output     = file.path(wd_1, "assets/analysis/pour_points_snapped.shp"),
+  snap_dist  = 150
+)
+
+# Watershed delineation, with one upstream catchment per pour point
+wbt_watershed(
+  d8_pntr  = file.path(wd_1, "assets/analysis/flow_dir.tif"),
+  pour_pts = file.path(wd_1, "assets/analysis/pour_points_snapped.shp"),
+  output   = file.path(wd_1, "assets/analysis/watersheds.tif")
+)
+})
+```
+
+```{r, assign-watersheds}
+run_if({
+# 1) Read back in watershed raster to memory
+watersheds_r <- rast(file.path(wd_1, "assets//analysis//watersheds.tif"))
+
+# 2) Read snapped pour points — row order matches watershed raster cell values
+pour_pts_snapped <- st_read(file.path(wd_1, "assets/analysis/pour_points_snapped.shp")) %>%
+  mutate(pour_pt_id = row_number())
+
+# 3) Convert watershed raster to polygons; cell values in watersheds.tif equal the pour point's row number
+watersheds_v <- as.polygons(watersheds_r) %>%
+  st_as_sf() %>%
+  rename(pour_pt_id = 1)
+
+# 4) Join watershed to village via pour point ID
+watersheds_v <- watersheds_v %>%
+  left_join(
+    st_drop_geometry(pour_pts_snapped) %>% dplyr::select(pour_pt_id, id, vllg_nm, country),
+    by = "pour_pt_id"
+  ) %>%
+  filter(!is.na(id))  # Drop any watersheds with no matched village
+
+# 5) Aggregate to village level
+watersheds_by_village <- watersheds_v %>%
+  group_by(id) %>%
+  summarize(
+    n_catchments = n(),
+    village_name = first(vllg_nm),
+    country      = first(country),
+    do_union     = TRUE,
+    .groups      = "drop"
+  ) %>%
+  mutate(
+    ws_area_km2 = as.numeric(st_area(geometry)) / 1e6
+  )
+
+# 6) Calculate forest area per village from binary raster
+cell_area_m2 <- prod(res(forest_30m))
+
+forest_per_village <- terra::extract(
+  forest_30m, 
+  vect(combined_tess),
+  fun = sum, 
+  na.rm = TRUE
+) %>%
+  mutate(
+    id               = combined_tess$id,
+    forest_area_km2  = predicted_mosaic * cell_area_m2 / 1e6  # predicted_mosaic is forest_30m's layer name, carried through by extract()
+  ) %>%
+  dplyr::select(id, forest_area_km2)
+
+# 7) Calculate village polygon area
+combined_tess <- combined_tess %>%
+  mutate(village_area_km2 = as.numeric(st_area(geometry)) / 1e6)
+
+# 8) Join everything together
+tess <- combined_tess %>%
+  left_join(
+    st_drop_geometry(watersheds_by_village) %>%
+      dplyr::select(id, ws_area_km2, n_catchments),
+    by = "id"
+  ) %>%
+  left_join(forest_per_village, by = "id") %>%
+  mutate(
+    ws_area_km2        = replace_na(ws_area_km2, 0),
+    n_catchments          = replace_na(n_catchments, 0),
+    watershed_per_area    = ws_area_km2 / village_area_km2, # watershed / polygon area
+    watershed_per_forest  = ifelse(                         # watershed / forest area
+      forest_area_km2 > 0, 
+      ws_area_km2 / forest_area_km2, 
+      NA
+    )
+  )
+})
+```
+
+## 2.4 Covariates
+
+```{r, building-count}
+run_if({
+# Count buildings per village
+building_counts <- tess %>%
+  st_join(buildings %>% dplyr::select(osm_id), join = st_intersects) %>%
+  st_drop_geometry() %>%
+  group_by(id) %>%
+  summarize(building_count = sum(!is.na(osm_id)), .groups = "drop")
+
+tess <- tess %>%
+  left_join(building_counts, by = "id") %>%
+  mutate(building_count = replace_na(building_count, 0))
+})
+```
+
+```{r, elevation}
+run_if({
+# Extract mean elevation for each village
+elev_per_village <- terra::extract(
+    dem,
+    vect(tess),
+    fun = mean,
+    na.rm = TRUE
+  ) %>%
+  mutate(id = tess$id) %>%
+  rename(mean_elev_m = 2) %>%  # rename the elevation column
+  dplyr::select(id, mean_elev_m)
+
+tess <- tess %>%
+  left_join(elev_per_village, by = "id")
+})
+```
+
+```{r, entrance-dist}
+run_if({
+# Cumulative distance along the border, measured from the valley entrance
+border_points <- st_line_sample(border, n = 500)
+border_points <- st_cast(border_points, "POINT")
+border_points_rev <- rev(border_points) # Reverse point order to start from the valley entrance
+border_pts_sf <- st_as_sf(border_points_rev)
+distances <- c(0, cumsum(
+  st_distance(border_pts_sf[-nrow(border_pts_sf), ],
+              border_pts_sf[-1, ], 
+              by_element = TRUE) %>% 
+  units::drop_units()
+))
+
+# Join back to tess
+tess <- tess %>% 
+  mutate(entrance_dist = distances[st_nearest_feature(st_centroid(geometry), border_pts_sf)])
+})
+```
+
+```{r, plot-elev-dist}
+run_if({
+# Calculate mean elevation
+mean_elev <- mean(tess$mean_elev_m, na.rm = TRUE)
+
+# Plot with colour based on smoothed elevation
+ggplot(tess, aes(x = entrance_dist / 1000, y = mean_elev_m, color = mean_elev_m)) +
+  geom_point(size = 2) +
+    geom_smooth(method = "gam", formula = y ~ s(x), se = FALSE, color = "black", size = 1) +  # Spline coloured by elevation
+    geom_hline(yintercept = mean_elev, linetype = "dashed", color = "black", size = 1) +  # Mean elevation reference line
+  theme_minimal() +
+  labs(x = "Distance along border (km)",
+       y = "Elevation (m)",
+       color = "Elevation (m)") +
+  scale_color_viridis(option = "plasma")
+})
+```
+
+## 2.4 Spatial hexagonal clusters
+
+```{r, hexgrid}
+run_if({
+# Get a bounding box that covers both sides of the border
+bbox <- st_bbox(border_buffer)
+
+bbox_poly <- st_as_sfc(bbox)
+
+# Create hex grid over full area
+hex_grid <- st_make_grid(bbox_poly, cellsize = 5000, square = FALSE) %>%
+  st_sf() %>%
+  mutate(grid_id = row_number())
+
+hex_grid <- st_intersection(hex_grid, AOI)
+
+# Scramble the fill id so adjacent hexes don't inherit row order, then plot
+hex_grid <- hex_grid %>%
+  mutate(cell_id_display = (grid_id * 2654435761L) %% nrow(.))
+
+ggplot(hex_grid) +
+  geom_sf(aes(fill = cell_id_display), colour = "white", linewidth = 0.2) +
+  scale_fill_viridis_c(option = "turbo", guide = "none") +
+  theme_minimal()
+})
+```
+
+
+## 2.5 Polygon to raster
+
+```{r, poly2rast}
+run_if({
+# Rasterise polygons for country, village, watershed size and leskhoz
+state_rast <- rasterize(border_buffer, blank_rast, field = "country") # Country
+village_rast <- rasterize(tess, blank_rast, field = "id") # Village
+cluster_rast <- rasterize(tess, blank_rast, field = "cluster") # Village cluster
+watershed_rast <- rasterize(tess, blank_rast, field = "ws_area_km2") # Watershed area
+watershed_norm_rast <- rasterize(tess, blank_rast, field = "watershed_per_area") # Watershed area, normalised by village area
+leskhoz_rast <- rasterize(tenure, blank_rast, field = "id") # Leskhoz
+goodgov_rast <- rasterize(tenure, blank_rast, field = "const_gov") # Leskhoz good governance
+hexgrid_rast <- rasterize(hex_grid, blank_rast, field = "cell_id_display")
+
+# Rename raster band names
+names(village_rast) <- "village_id"
+names(cluster_rast) <- "cluster"
+names(watershed_rast) <- "watershed_size"
+names(watershed_norm_rast) <- "watershed_size_norm"
+names(tenure_line_dist) <- "leskhoz_dist"
+names(leskhoz_rast) <- "leskhoz_present"
+names(goodgov_rast) <- "good_gov"
+names(forest_30m) <- "FFC"
+names(shrine_dist) <- "shrine"
+names(hexgrid_rast) <- "hex_id"
+
+# Fill leskhoz raster with 0s for absence
+leskhoz_rast <- subst(leskhoz_rast, NA, 0)
+goodgov_rast <- subst(goodgov_rast, NA, 0)
+})
+```
+
+```{r, filter-forest}
+run_if({
+# Mask to pure forest areas
+t_forest <- 0.20 # Pixels that contain <20\% forest cover within a 3×3 neighbourhood, we retain all classified forest pixels inside leskhozes.
+
+# 1) Forest fraction of the classified area (NA where nothing classified)
+forest <- project(rast(file.path(wd_1, "classification", "predicted_mosaic", "predicted_binary.tif")), blank_rast, method = "average")
+score  <- ifel(is.na(forest), 0, forest)
+
+# 2) Smooth, then threshold
+core <- focal(score, w = 3, fun = "mean", na.rm = TRUE) > t_forest
+
+# 3) Hold leskhoz cells intact
+mask <- (core | leskhoz_rast == 1) & !is.na(forest)
+
+writeRaster(mask, file.path(wd_1, "assets", "analysis", "forest-mask", "forest_mask_30m.tif"), datatype = "INT1U", overwrite = TRUE)
+
+forest_mask <- terra::rast(file.path(wd_1, "assets", "analysis", "forest-mask", "forest_mask_30m.tif"))
+forest_NDVI_raster_images <- mask(forest_NDVI_raster_images, forest_mask, maskvalues = 0)
+msavi_raster_images <- mask(msavi_raster_images, forest_mask, maskvalues = 0)
+})
+```
+
+## 2.6 Stack rasters
+
+```{r, raster-stack}
+run_if({
+# Stack all variables as rasters
+stack <- c(forest_NDVI_raster_images,
+           msavi_raster_images,
+           ndvi_count_rast,
+           acq_images_reproj,
+           ndwi_rast,
+           state_rast,
+           village_rast, 
+           cluster_rast,
+           watershed_rast,
+           watershed_norm_rast,
+           leskhoz_rast,
+           goodgov_rast, 
+           tenure_line_dist,
+           era5temp_raster_images_reproj, 
+           era5precip_raster_images_reproj, 
+           forest_30m,
+           shrine_dist,
+           hexgrid_rast
+)
+
+stack_cropped <- crop(stack, AOI)
+stack_masked <- mask(stack_cropped, AOI)
+
+# Keep only cells with more than five years of NDVI data, then extract the stack for those cells
+valid_cells <- which(values(stack_masked[["ndvi_count"]], mat = FALSE) > 5)
+stack_df <- terra::extract(stack_masked, valid_cells, xy = TRUE)
+setDT(stack_df)                       # Convert in place, no extra copy
+stack_df[, pixel_id := valid_cells]
+})
+```
+
+```{r, pivot-longer}
+run_if({
+# Pivot longer across the time-varying variables (NDVI, MSAVI, NDWI, precipitation, temperature, acquisition date)
+df_long <- stack_df %>%
+  pivot_longer(
+    cols = matches("^(ndvi|msavi|ndwi|precip|temp|acq)_\\d{4}$"),
+    names_to    = c(".value", "year"),
+    names_pattern = "(.*)_(\\d{4})"
+  ) %>%
+  mutate(
+    year            = as.integer(year),
+    leskhoz_present = ifelse(is.na(leskhoz_present), 0, leskhoz_present),
+    good_gov        = ifelse(is.na(good_gov), 0, good_gov)
+  )
+
+# Ensure that no leskhozes fall in Afghanistan, there may be overlap at the river border due to coarse leskhoz demarcation
+df_long <- df_long %>%
+  mutate(leskhoz_present = ifelse(country == "Afghanistan", 0, leskhoz_present))
+
+# Convert year to numeric
+df_long$year <- as.numeric(df_long$year)
+
+# Create an event time variable (years relative to 1992)
+treatment_year <- 1992
+df_long <- df_long %>%
+  mutate(
+    post = ifelse(year >= treatment_year, 1, 0),
+    treated = ifelse(country == "Tajikistan", 1, 0),
+    event_time = year - treatment_year)
+
+# Create the leskhoz treatment-group indicators
+df_long <- df_long %>%
+  mutate(
+    # Flag well-managed leskhozes (good_gov implies leskhoz_present)
+    leskhoz_good = ifelse(good_gov == 1, 1, 0),
+    
+    # Interact treatment with the well-managed leskhoz flag
+    treated_leskhoz_good = treated * leskhoz_good
+  )
+
+# Create a lagged precipitation variable
+df_long <- df_long %>%
+  arrange(pixel_id, year) %>%
+  group_by(pixel_id) %>%
+  mutate(precip_lag1 = dplyr::lag(precip, 1)) %>%
+  ungroup()
+
+# Create an acquisition DoY control variable
+df_long <- df_long %>%
+  mutate(
+    acq_date = as.POSIXct(acq / 1000, origin = "1970-01-01", tz = "UTC")
+  )
+
+df_long <- df_long %>%
+  mutate(
+    acq_doy = data.table::yday(acq_date)
+  )
+
+# Create columns with expected names for Conley (1999) clustering
+df_long <- df_long %>%
+  mutate(lat = y, lon = x)
+
+# Project outside mutate, then assign
+coords   <- sf_project(from = st_crs(32642), to = st_crs(4326), pts = cbind(df_long$x, df_long$y))
+df_long$lon <- coords[, 1]
+df_long$lat <- coords[, 2]
+})
+```
+
+## 2.7 Write df_long as .Rds
+
+```{r, panel-rds}
+run_if({
+# Relabel pixel_id and hex_id before export (see the helper in section 1) so that the public-facing panel carries no raster cell numbers
+set.seed(1992)
+df_long$pixel_id <- relabel_ids(df_long$pixel_id)
+df_long$hex_id   <- relabel_ids(df_long$hex_id)
+
+df_long_export <- df_long %>%
+  subset(year >= 1988 & year <= 2003) %>%
+  subset(select = -c(x, y, ndvi_count, acq, acq_date, lat, lon)) %>% # Remove superfluous and identifying columns
+  mutate(
+      across(c(cluster, year, treated, good_gov, leskhoz_present), as.integer),
+      across(c(ndvi, msavi, ndwi, precip, precip_lag1, FFC), \(z) round(z, 4)),
+      temp           = round(temp, 3),
+      watershed_size = round(watershed_size, 3),
+      leskhoz_dist   = as.integer(round(leskhoz_dist, 1)),   # Metres
+      shrine         = as.integer(round(shrine))
+    )
+saveRDS(df_long_export, file = here("assets", "panel.rds"), compress = 'xz')
+})
+```
+
+
+# 3 Matching
+
+```{r, read-rds}
+if (!eval_gate) { # Only read in when eval_gate = FALSE
+
+df_long <- readRDS(here("assets", "panel.rds"))
+}
+```
+
+```{r, coord-check}
+# Public message noting the absence of coordinates in public-facing data
+has_coords <- all(c("x", "y", "lat", "lon") %in% names(df_long))
+if (!has_coords)
+  message("panel.rds carries no coordinates, and so the semivariogram will be read ",
+          "from its precomputed sidecar and the Conley column dropped from ",
+          "Table S5. No point estimate is affected.")
+```
+
+
+```{r, raw-pre-trends}
+# 1) Pre-treatment data only
+df_pre <- df_long[df_long$year < 1992 & df_long$year >= 1988, ]
+
+# 2) Regression with year x treated interactions
+pre_fit <- feols(
+  ndvi ~ i(year, treated, ref = 1991) | pixel_id + year,  # 1991 = reference year
+  data    = df_pre,
+  cluster = ~village_id
+)
+
+# 3) Joint Wald test on all year x treated interactions
+wald_raw <- wald(pre_fit, keep = "year::")
+p_raw    <- wald_raw$p
+
+cat(sprintf("Raw data joint pre-trend p-value: %.4f\n", p_raw))
+
+# 4) Initialise results table
+pretrend_table <- data.table(
+  method      = "Raw (unmatched)",
+  p_pretrend  = p_raw
+)
+```
+
+```{r, entropy-balancing}
+# 1) Construct pixel-level pre-treatment characteristics
+dt_long <- setDT(df_long)
+
+df_pre <- dt_long[event_time %between% c(-7, -1)]
+
+avg_ndvi_pre <- df_pre[, .(avg_ndvi_pre = mean(ndvi, na.rm = TRUE)), by = pixel_id]
+sd_ndvi_pre  <- df_pre[, .(sd_ndvi_pre  = sd(ndvi, na.rm = TRUE)),  by = pixel_id]
+
+trend_pre <- df_pre[!is.na(ndvi), {
+  n <- .N
+  if (n >= 2) {
+    sx  <- sum(event_time)
+    sy  <- sum(ndvi)
+    sxy <- sum(event_time * ndvi)
+    sxx <- sum(event_time^2)
+    slope <- (n * sxy - sx * sy) / (n * sxx - sx^2)
+    .(trend_pre = slope, n_pre_obs = n)
+  } else {
+    .(trend_pre = NA_real_, n_pre_obs = n)
+  }
+}, by = pixel_id]
+
+# Time-invariant pixel characteristics
+pixel_chars <- df_long[, .(
+  treated = first(treated)
+), by = pixel_id]
+
+# Merge
+pixel_df <- Reduce(function(a, b) merge(a, b, by = "pixel_id", all.x = TRUE),
+                   list(pixel_chars, avg_ndvi_pre, sd_ndvi_pre, trend_pre))
+
+# Filter: require >= 3 pre-period NDVI observations
+pixel_df <- pixel_df[!is.na(n_pre_obs) & n_pre_obs >= 3]
+pixel_df[is.na(sd_ndvi_pre), sd_ndvi_pre := 0]
+pixel_df <- pixel_df[!is.na(treated) & !is.na(avg_ndvi_pre) & !is.na(trend_pre)]
+
+pixel_match <- as.data.frame(pixel_df)
+
+cat(sprintf("Entropy balancing sample: %d treated, %d control\n",
+            sum(pixel_match$treated == 1), sum(pixel_match$treated == 0)))
+
+# 2) Run entropy balancing (moments = 2)
+
+ebal <- weightit(
+  treated ~ avg_ndvi_pre + sd_ndvi_pre + trend_pre,
+  data    = pixel_match,
+  method  = "ebal",
+  moments = 2,
+  estimand = "ATT"
+)
+
+cat(sprintf("Control ESS: %.0f\n", ESS(ebal$weights[pixel_match$treated == 0])))
+
+# 3) Balance diagnostics
+
+bal.tab(ebal, un = TRUE, thresholds = c(m = 0.1))
+
+# 4) Merge weights back to panel
+
+wt_dt <- data.table(
+  pixel_id    = pixel_match$pixel_id,  # keep original type (integer)
+  ebal_weight = ebal$weights
+)
+
+# Keep only pixels that survived filtering
+df_ebal <- df_long[pixel_id %in% pixel_match$pixel_id]
+df_ebal <- merge(df_ebal, wt_dt, by = "pixel_id", all.x = TRUE)
+
+df_ebal[, `:=`(
+  doy_sin = sin(2 * pi * acq_doy / 365),
+  doy_cos = cos(2 * pi * acq_doy / 365)
+)]
+
+# Joint pre-trend p-value for entropy balancing
+df_ebal_pre <- df_ebal[year < 1992 & year >= 1988]
+
+pre_fit_ebal <- feols(
+  ndvi ~ i(year, treated, ref = 1991) | pixel_id + year,
+  data    = df_ebal_pre,
+  weights = ~ebal_weight,
+  cluster = ~village_id
+)
+
+wald_ebal <- wald(pre_fit_ebal, keep = "year::")
+p_ebal    <- wald_ebal$p
+
+cat(sprintf("Entropy balancing joint pre-trend p-value: %.4f\n", p_ebal))
+
+# Append to table
+pretrend_table <- rbind(pretrend_table, data.table(
+  method     = "Entropy balancing",
+  p_pretrend = p_ebal
+))
+```
+
+```{r, propensity-score-matching}
+# 1) PSM weights 
+ps_wt <- weightit(
+  treated ~ avg_ndvi_pre + sd_ndvi_pre + trend_pre,
+  data     = pixel_match,
+  method   = "ps",          # logistic propensity score
+  estimand = "ATE",
+  stabilize = TRUE          # stabilised weights → less extreme values
+)
+
+# Trim extreme weights
+ps_wt <- trim(ps_wt, at = 0.99)
+
+cat(sprintf("PSM – Control ESS: %.0f\n", ESS(ps_wt$weights[pixel_match$treated == 0])))
+bal.tab(ps_wt, un = TRUE, thresholds = c(m = 0.1))
+
+# 2) Merge back 
+wt_ps <- data.table(
+  pixel_id   = pixel_match$pixel_id,
+  psm_weight = ps_wt$weights
+)
+
+df_psm <- df_long[pixel_id %in% pixel_match$pixel_id]
+df_psm <- merge(df_psm, wt_ps, by = "pixel_id", all.x = TRUE)
+df_psm[, `:=`(
+  doy_sin = sin(2 * pi * acq_doy / 365),
+  doy_cos = cos(2 * pi * acq_doy / 365)
+)]
+
+df_psm_pre <- df_psm[year < 1992 & year >= 1988]
+
+pre_fit_psm <- feols(
+  ndvi ~ i(year, treated, ref = 1991) | pixel_id + year,
+  data    = df_psm_pre,
+  weights = ~psm_weight,
+  cluster = ~village_id
+)
+
+wald_psm <- wald(pre_fit_psm, keep = "year::")
+p_psm    <- wald_psm$p
+
+cat(sprintf("PSM joint pre-trend p-value: %.4f\n", p_psm))
+
+pretrend_table <- rbind(pretrend_table, data.table(
+  method     = "PSM",
+  p_pretrend = p_psm
+))
+```
+
+```{r, synthetic-DiD}
+# 1) Build balanced village × year panel, drop 2019 due to missing data
+sdid_agg <- df_long[pixel_id %in% pixel_match$pixel_id & year >= 1988 & year != 2019, .(
+  ndvi    = mean(ndvi, na.rm = TRUE),
+  treated = as.integer(max(country == "Tajikistan") & year >= 1992)
+), by = .(village_id, year)]
+
+set.seed(123)
+complete_villages <- sdid_agg[, .(
+  n_years = .N,
+  n_na    = sum(is.na(ndvi))
+), by = village_id][n_years == uniqueN(sdid_agg$year) & n_na == 0, village_id]
+
+sdid_bal <- sdid_agg[village_id %in% complete_villages]
+
+cat(sprintf("SDID panel: %d villages × %d years (%d treated, %d control)\n",
+            uniqueN(sdid_bal$village_id),
+            uniqueN(sdid_bal$year),
+            sdid_bal[, .(e = max(treated)), by = village_id][e == 1, .N],
+            sdid_bal[, .(e = max(treated)), by = village_id][e == 0, .N]))
+
+# 2) Setup and estimate
+setup    <- panel.matrices(as.data.frame(sdid_bal),
+                           unit = "village_id", time = "year",
+                           outcome = "ndvi",    treatment = "treated")
+
+tau_sdid <- synthdid_estimate(setup$Y, setup$N0, setup$T0)
+set.seed(123)  # the bootstrap SE below is stochastic
+se_sdid  <- sqrt(vcov(tau_sdid, method = "bootstrap", replications = 200))
+
+cat(sprintf("SDID ATT: %.4f  SE: %.4f  p = %.4f\n",
+            as.numeric(tau_sdid), se_sdid,
+            2 * pnorm(-abs(as.numeric(tau_sdid) / se_sdid))))
+
+# 3) Visualise
+synthdid_plot(tau_sdid)
+
+# 4) Propagate weights back to pixels
+omega_hat  <- attr(tau_sdid, "weights")$omega
+lambda_hat <- attr(tau_sdid, "weights")$lambda
+
+village_wt <- data.table(
+  village_id = rownames(setup$Y)[1:setup$N0],
+  sdid_omega = omega_hat
+)
+
+df_sdid <- df_long[pixel_id %in% pixel_match$pixel_id]
+df_sdid[, village_id := as.character(village_id)]
+df_sdid <- merge(df_sdid, village_wt, by = "village_id", all.x = TRUE)
+df_sdid[treated == 1, sdid_omega := 1]
+df_sdid[, `:=`(
+  doy_sin = sin(2 * pi * acq_doy / 365),
+  doy_cos = cos(2 * pi * acq_doy / 365)
+)]
+
+# 5) Joint pre-trend p-value
+Y  <- setup$Y
+N0 <- setup$N0
+T0 <- setup$T0
+
+synth_pre   <- as.vector(t(omega_hat) %*% Y[1:N0, 1:T0])
+treated_pre <- as.vector(colMeans(Y[(N0 + 1):nrow(Y), 1:T0]))
+pre_resid   <- treated_pre - synth_pre
+
+p_sdid <- pchisq(sum(pre_resid^2) / var(pre_resid), df = T0, lower.tail = FALSE)
+
+cat(sprintf("SDID joint pre-trend p-value: %.4f\n", p_sdid))
+
+# 6) Append to pretrend table
+pretrend_table <- rbind(pretrend_table, data.table(
+  method     = "SDID",
+  p_pretrend = p_sdid
+))
+
+print(pretrend_table)
+```
+
+```{r, save-table}
+tabular_code <- pretrend_table %>%
+  mutate(
+    p_pretrend = sprintf("%.4f", p_pretrend),
+    method     = factor(method, levels = c("Raw (unmatched)", 
+                                           "Entropy balancing", 
+                                           "PSM", 
+                                           "SDID"))
+  ) %>%
+  arrange(method) %>%
+  kbl(
+    format    = "latex",
+    booktabs  = TRUE,
+    col.names = c("Method", "Joint Pre-trend $p$-value"),
+    escape    = FALSE,
+    align     = c("l", "c")
+    # No caption or label here, to avoid kbl() emitting a \begin{table} wrapper
+  ) %>%
+  # No kable_styling(), there is no float to hold in position
+  row_spec(0, bold = TRUE) %>%
+  # Use footnote() rather than add_footnote() so the note can be split across lines with a vector
+  footnote(
+    general = c("Joint $F$-test on year $\\\\times$ treatment interactions in",
+                "the pre-treatment period (1988--1991). Higher $p$-values",
+                "indicate better pre-trend balance."),
+    general_title = "",
+    footnote_as_chunk = FALSE,
+    escape   = FALSE
+  ) %>%
+  as.character() # Extract the raw LaTeX as a character string
+
+# 2) Wrap the tabular code in the custom LaTeX commands
+pretrend_tex <- paste0(
+  "\\begin{center}\n",
+  "\\centering\n",
+  "\\captionsetup{labelfont=bf, labelsep=newline, justification=raggedright, singlelinecheck=false}\n",
+  "\\captionof{table}{\\label{tab:pretrends}Joint pre-treatment parallel trends test by estimation method.}\n",
+  "\\centering\n",
+  tabular_code,
+  "\\end{center}\n"
+)
+
+# 3) Write the final string to the .tex file
+writeLines(pretrend_tex, here("tables/pretrends.tex"))
+```
+
+# 4 Estimation
+
+```{r, analysis-params}
+# 1) Global analysis parameters
+# These parameters set the treatment period used for the ATE, coefficient-size, and cross-sectional RD estimates below, and live in the global environment so the treatment period is easy to adjust. The event-study models above estimate year-interaction terms, plotted below over relative periods (years to conflict) 0-10.
+cfg <- list(
+  periods = 0:10
+)
+```
+
+## 4.1 DiD
+
+```{r, event-study-models}
+# 1) Baseline conflict effect
+est_ebal <- feols(
+  ndvi ~ i(event_time, treated, ref = -1) +
+         precip + temp + precip_lag1 |
+         pixel_id + year^cluster,
+  data    = df_ebal,
+  weights = ~ebal_weight,
+  cluster = ~hex_id
+)
+
+# 2) Leskhoz interactions event study estimation, the preferred specification
+est_les_ebal <- feols(
+  ndvi ~ i(event_time, treated, ref = -1) +
+         i(event_time, leskhoz_present, ref = -1) +
+         i(event_time, treated_leskhoz_good, ref = -1) +
+         precip + temp + precip_lag1 |
+         pixel_id + year^cluster,
+  data    = df_ebal,
+  weights = ~ebal_weight,
+  cluster = ~hex_id
+)
+```
+
+### 4.1.1 DiD plotting
+
+```{r, plot-ES}
+# 1) Extract all event-study coefficients once
+extract_es_coefs <- function(model) {
+  broom::tidy(model) %>%
+    filter(str_detect(term, "event_time::")) %>%
+    mutate(event_time = as.numeric(str_extract(term, "-?\\d+")))
+}
+
+# 2) Build an aggregate series from one or more interaction patterns
+build_series <- function(coefs_df, model, patterns, label,
+                         max_time = 11, ref_time = -1) {
+  b   <- coef(model)
+  V   <- vcov(model)
+  nms <- names(b)
+
+  times <- sort(unique(coefs_df$event_time))
+  times <- times[times <= max_time]
+
+  rows <- lapply(times, \(t) {
+    sel_list <- lapply(patterns, \(p)
+      nms[grepl(p, nms) & grepl(paste0("event_time::", t, ":"), nms)]
+    )
+    sel <- unlist(sel_list)
+    if (length(sel) == 0) return(NULL)
+
+    est <- sum(b[sel])
+    se  <- sqrt(sum(diag(V[sel, sel, drop = FALSE])))
+
+    tibble(event_time = t, estimate = est, std.error = se, group = label)
+  })
+
+  bind_rows(rows) %>%
+    mutate(ci_lower = estimate - 1.96 * std.error,
+           ci_upper = estimate + 1.96 * std.error) %>%
+    bind_rows(tibble(event_time = ref_time, estimate = 0, std.error = 0,
+                     group = label, ci_lower = 0, ci_upper = 0)) %>%
+    arrange(event_time)
+}
+
+# 3) Build baseline series from est_ebal
+coefs    <- extract_es_coefs(est_ebal)
+baseline <- build_series(coefs, est_ebal, ":treated$",
+                         label = "Conflict")
+
+# Y range for Plot A
+y_range_a  <- range(c(baseline$ci_lower, baseline$ci_upper), na.rm = TRUE) +
+              c(-0.005, 0.005)
+
+# Colour map
+color_map <- c(
+  "Conflict"             = "black",
+  "Unmanaged commons"    = "#DF536B",
+  "Managed commons"      = "#feb24c"
+)
+
+# Baseline layer
+layer_baseline <- function(data) {
+  list(
+    geom_errorbar(data = data,
+                  aes(ymin = ci_lower, ymax = ci_upper, color = group),
+                  width = 0.4),
+    geom_point(data = data, aes(color = group), size = 2.15, shape = 16)
+  )
+}
+
+# 4) Shared theme
+es_theme <- function() {
+  theme_minimal() +
+  theme(
+    panel.border       = element_rect(color = "black", fill = NA, linewidth = 1),
+    axis.text.y        = element_text(size = 12, color = "black", angle = 90, hjust = 0.5),
+    axis.text.x        = element_text(size = 11, color = "black"),
+    panel.grid.major.x = element_line(linetype = "dotted", color = "gray70"),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.major.y = element_line(linetype = "dotted", color = "gray70"),
+    panel.grid.minor.y = element_blank()
+  )
+}
+
+panel_label <- function(label) {
+  annotate("text", x = -5, y = Inf, label = label,
+           size = 7, fontface = "bold", vjust = 1.5, hjust = 0.5)
+}
+
+# 5) Shared base layer builder
+reference_lines <- list(
+  geom_hline(yintercept = 0, linetype = "solid",  color = "black"),
+  geom_vline(xintercept = -1, linetype = "dashed", color = "black")
+)
+
+es_scales <- function(y_range) list(
+  scale_x_continuous(breaks = seq(-5, 11, by = 5)),
+  scale_color_manual(values = color_map),
+  scale_fill_manual(values  = color_map),
+  coord_cartesian(xlim = c(-5, 11), ylim = y_range),
+  labs(x = "Years to Conflict", y = "Effect on Forest NDVI",
+       color = NULL, fill = NULL)
+)
+
+# Panel A
+plot_a <- ggplot(baseline, aes(x = event_time, y = estimate,
+                                color = group, fill = group)) +
+  layer_baseline(baseline) +
+  reference_lines +
+  panel_label("A") +
+  es_scales(y_range_a) +
+  es_theme() +
+  theme(legend.position = "none")
+
+# Save the single-panel figure
+ggsave(here("figures", "DD_panel_fig1.png"), plot_a, width = 5, height = 5, dpi = 600)
+```
+
+```{r, plot-ES-interact}
+# 1) Extract all event-study coefficients once
+extract_es_coefs <- function(model) {
+  broom::tidy(model) %>%
+    filter(str_detect(term, "event_time::")) %>%
+    mutate(event_time = as.numeric(str_extract(term, "-?\\d+")))
+}
+
+# 2) Build an aggregate series from one or more interaction patterns
+build_series <- function(coefs_df, model, patterns, label,
+                          max_time = 11, ref_time = -1) {
+  b   <- coef(model)
+  V   <- vcov(model)
+  nms <- names(b)
+
+  times <- sort(unique(coefs_df$event_time))
+  times <- times[times <= max_time]
+
+  rows <- lapply(times, \(t) {
+    sel_list <- lapply(patterns, \(p)
+      nms[grepl(p, nms) & grepl(paste0("event_time::", t, ":"), nms)]
+    )
+    sel <- unlist(sel_list)
+    if (length(sel) == 0) return(NULL)
+
+    est <- sum(b[sel])
+    se  <- sqrt(sum(diag(V[sel, sel, drop = FALSE])))
+
+    tibble(event_time = t, estimate = est, std.error = se, group = label)
+  })
+
+  bind_rows(rows) %>%
+    mutate(ci_lower = estimate - 1.96 * std.error,
+           ci_upper = estimate + 1.96 * std.error) %>%
+    bind_rows(tibble(event_time = ref_time, estimate = 0, std.error = 0,
+                     group = label, ci_lower = 0, ci_upper = 0)) %>%
+    arrange(event_time)
+}
+
+# 3) Build all series from est_les_ebal
+coefs    <- extract_es_coefs(est_les_ebal)
+baseline <- build_series(coefs, est_les_ebal, ":treated$",
+                          label = "Private")
+agg_les  <- build_series(coefs, est_les_ebal, c(":treated$", ":leskhoz_present$"),
+                          label = "Unmanaged commons")
+agg_good <- build_series(coefs, est_les_ebal,
+                          c(":treated$", ":leskhoz_present$", ":treated_leskhoz_good$"),
+                          label = "Managed commons")
+
+# Rebuild data_b and data_c
+data_b <- bind_rows(baseline, agg_les) %>%
+  mutate(group = factor(group, levels = c("Private", "Unmanaged commons")))
+
+data_c <- bind_rows(baseline, agg_les, agg_good) %>%
+  mutate(group = factor(group, levels = c("Private",
+                                           "Unmanaged commons",
+                                           "Managed commons")))
+
+# Plot A gets its own y-axis range so baseline variation stays visible, Plots B and C share a common range below
+y_range_a  <- range(c(baseline$ci_lower, baseline$ci_upper), na.rm = TRUE) +
+              c(-0.005, 0.005)
+
+all_ci     <- bind_rows(baseline, agg_les, agg_good)
+y_range_bc <- range(c(all_ci$ci_lower, all_ci$ci_upper), na.rm = TRUE) +
+              c(-0.005, 0.005)
+
+# Colour map
+color_map <- c(
+  "Private"              = "black",
+  "Unmanaged commons"    = "#DF536B",
+  "Managed commons"  = "#feb24c"
+)
+
+# layer_baseline maps colour inside aes() so it appears in the legend
+layer_baseline <- function(data) {
+  list(
+    geom_errorbar(data = data,
+                  aes(ymin = ci_lower, ymax = ci_upper, color = group),
+                  width = 0.4),
+    geom_point(data = data, aes(color = group), size = 2.15, shape = 16)
+  )
+}
+
+# 4) Shared theme
+es_theme <- function() {
+  theme_minimal() +
+  theme(
+    panel.border       = element_rect(color = "black", fill = NA, linewidth = 1),
+    axis.text.y        = element_text(size = 12, color = "black", angle = 90, hjust = 0.5),
+    axis.text.x        = element_text(size = 11, color = "black"),
+    panel.grid.major.x = element_line(linetype = "dotted", color = "gray70"),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.major.y = element_line(linetype = "dotted", color = "gray70"),
+    panel.grid.minor.y = element_blank()
+  )
+}
+
+legend_theme <- function() {
+  theme(
+    legend.position    = c(0.001, 0.001),
+    legend.justification = c(0, 0),
+    legend.background  = element_rect(color = "black", fill = "white", linewidth = 0.35),
+    legend.margin      = ggplot2::margin(4, 6, 4, 6),
+    legend.key.size    = unit(0.4, "cm"),
+    legend.text        = element_text(size = 9),
+    legend.title       = element_text(size = 0),
+    legend.key         = element_rect(fill = "white", color = NA),
+    legend.key.width   = unit(0.4, "cm")
+  )
+}
+
+layer_agg <- function(data, shape = 18, size = 3.15) {
+  list(
+    geom_ribbon(data = data, aes(ymin = ci_lower, ymax = ci_upper, fill = group),
+                alpha = 0.2, color = NA),
+    geom_line(data  = data, aes(color = group), linewidth = 0.8),
+    geom_point(data = data, aes(color = group), size = size, shape = shape)
+  )
+}
+
+panel_label <- function(label) {
+  annotate("text", x = -5, y = Inf, label = label,
+           size = 7, fontface = "bold", vjust = 1.5, hjust = 0.5)
+}
+
+# 5) Shared base layer builder
+reference_lines <- list(
+  geom_hline(yintercept = 0, linetype = "solid",  color = "black"),
+  geom_vline(xintercept = -1, linetype = "dashed", color = "black")
+)
+
+# es_scales: no guides() here
+es_scales <- function(y_range) list(
+  scale_x_continuous(breaks = seq(-5, 11, by = 5)),
+  scale_color_manual(values = color_map),
+  scale_fill_manual(values  = color_map),
+  coord_cartesian(xlim = c(-5, 11), ylim = y_range),
+  labs(x = "Years to Conflict", y = "Effect on Forest NDVI",
+       color = NULL, fill = NULL)
+)
+
+# Per-panel guide overrides (shape/linetype must match number of groups)
+guides_b <- guides(
+  color = guide_legend(override.aes = list(
+    alpha   = 1,
+    linetype = c(0, 1),
+    shape    = c(16, 18)
+  )),
+  fill = "none"
+)
+
+guides_c <- guides(
+  color = guide_legend(override.aes = list(
+    alpha    = 1,
+    linetype = c(0, 1, 1),
+    shape    = c(16, 18, 15)
+  )),
+  fill = "none"
+)
+
+# Panel A
+plot_a <- ggplot(baseline, aes(x = event_time, y = estimate,
+                                color = group, fill = group)) +
+  layer_baseline(baseline) +
+  reference_lines +
+  panel_label("A") +
+  es_scales(y_range_a) +
+  es_theme() +
+  theme(legend.position = "none")
+
+# Panel B
+plot_b <- ggplot(data_b, aes(x = event_time, y = estimate,
+                              color = group, fill = group)) +
+  layer_baseline(filter(data_b, group == "Conflict")) +
+  layer_agg(filter(data_b, group == "Unmanaged commons"), shape = 18, size = 3.15) +
+  reference_lines +
+  panel_label("B") +
+  es_scales(y_range_bc) +
+  guides_b +
+  es_theme() +
+  legend_theme()
+
+# Panel C
+plot_c <- ggplot(data_c, aes(x = event_time, y = estimate,
+                              color = group, fill = group)) +
+  layer_baseline(filter(data_c, group == "Private")) +
+  layer_agg(filter(data_c, group == "Unmanaged commons"),         shape = 18, size = 3.15) +
+  layer_agg(filter(data_c, group == "Managed commons"), shape = 15, size = 2.15) +
+  reference_lines +
+  panel_label("B") + # Labelled "B" since the published figure has only two panels; would be "C" in a three-tenure-type layout
+  es_scales(y_range_bc) +
+  guides_c +
+  es_theme() +
+  legend_theme()
+
+ggsave(here("figures", "DD_panel_fig2.png"), plot_c, width = 5, height = 5, dpi = 600)
+```
+
+```{r, beamer-figures}
+# Build figures for slides
+make_build_slide <- function(show_les = FALSE, show_good = FALSE) {
+  p <- ggplot(mapping = aes(x = event_time, y = estimate,
+                            color = group, fill = group)) +
+    layer_baseline(baseline)
+
+  if (show_les)  p <- p + layer_agg(agg_les,  shape = 18, size = 3.15)
+  if (show_good) p <- p + layer_agg(agg_good, shape = 15, size = 2.15)
+
+  p +
+    reference_lines +
+    es_scales(y_range_bc) +   # same y-range on every slide
+    es_theme() +
+    theme(legend.position = "none")
+}
+
+slide_1 <- make_build_slide()
+slide_2 <- make_build_slide(show_les = TRUE)
+slide_3 <- make_build_slide(show_les = TRUE, show_good = TRUE)
+
+slides <- list(slide_1, slide_2, slide_3)
+for (i in seq_along(slides)) {
+  ggsave(here("images", sprintf("DD_build_%d.png", i)), slides[[i]],
+         width = 5, height = 5, dpi = 600)
+}
+```
+
+## 4.2 RD
+
+```{r, RD}
+# 1) Collapse to cross-sectional delta-NDVI
+make_collapse <- function(df, dist_var) {
+  df %>%
+    group_by(pixel_id, dist_km = {{ dist_var }} / 1000, treated) %>%
+    summarise(
+      delta_ndvi  = mean(ndvi[event_time >= 0 & event_time <= 10], na.rm = TRUE) -
+                    mean(ndvi[event_time < 0], na.rm = TRUE),
+      ebal_weight = first(ebal_weight),          # Carry weight and hex_id through the collapse
+      hex_id = first(hex_id),
+      FFC = first(FFC),                          
+      .groups = "drop"
+    ) %>%
+    # Keep treated pixels with a valid distance and non-zero FFC
+    filter(treated == 1, !is.na(dist_km), FFC > 0) 
+}
+
+# 2) Run RD + RKD and return a tidy results list
+run_rd <- function(df, rd_args, rkd_args = NULL, label = "",
+                   weights_col = "ebal_weight", cluster_col = "hex_id") {
+  w <- if (!is.null(weights_col) && weights_col %in% names(df)) df[[weights_col]] else NULL
+  cl <- if (!is.null(cluster_col) && cluster_col %in% names(df)) df[[cluster_col]] else NULL
+
+  rd <- do.call(rdrobust,
+    c(list(y = df$delta_ndvi, x = df$dist_km, weights = w, cluster = cl), rd_args))
+  
+  # RKD is optional (res2 only passes rd_args)
+  rkd <- if (!is.null(rkd_args)) {
+    do.call(rdrobust, c(list(y = df$delta_ndvi, x = df$dist_km, weights = w, cluster = df$hex_id), rkd_args))
+  } else NULL
+
+  kink_est <- if (!is.null(rkd)) rkd$coef[2] else NA_real_
+  kink_se  <- if (!is.null(rkd)) rkd$se[2]   else NA_real_
+
+  mean_d <- df %>%
+    filter(dist_km > 0) %>%
+    summarise(mean_d = mean(dist_km)) %>%
+    pull(mean_d)
+
+  att    <- kink_est * mean_d
+  att_se <- kink_se  * mean_d
+  
+  # Calculate R2 within the selected bandwidth
+  cutoff   <- if (!is.null(rd_args$c)) rd_args$c else 0
+  bw_left  <- rd$bws[1, 1]
+  bw_right <- rd$bws[1, 2]
+  
+  # Subset to bandwidth and create treatment dummy
+  df_bw <- df %>% 
+    filter(dist_km >= (cutoff - bw_left) & dist_km <= (cutoff + bw_right)) %>%
+    mutate(.treat = as.numeric(dist_km > cutoff))
+  
+  # Match the weights to the subset if they exist
+  if (!is.null(w)) {
+    df_bw$.w <- w[df$dist_km >= (cutoff - bw_left) & df$dist_km <= (cutoff + bw_right)]
+    mod_r2 <- fixest::feols(delta_ndvi ~ .treat, data = df_bw, weights = ~ .w)
+  } else {
+    mod_r2 <- fixest::feols(delta_ndvi ~ .treat, data = df_bw)
+  }
+  
+  rd_r2 <- fixest::fitstat(mod_r2, "r2")[[1]]
+
+  cat(sprintf(
+    "\n── %s ──────────────────────────────────────\n
+RD estimate:        %.4f (SE: %.4f)\n
+RD R-squared:       %.4f\n
+Kink estimate:      %.4f\n
+Mean interior dist: %.4f km\n
+ATT_RKD:            %.4f\n
+ATT SE:             %.4f  95%% CI: [%.4f, %.4f]\n",
+    label,
+    rd$coef[1], rd$se[1],
+    rd_r2,
+    kink_est,
+    mean_d,
+    att,
+    att_se, att - 1.96 * att_se, att + 1.96 * att_se
+  ))
+
+  list(rd = rd, rkd = rkd,
+       r2       = rd_r2,
+       kink_est = kink_est, kink_se = kink_se,
+       mean_d   = mean_d,
+       att      = att,      att_se  = att_se)
+}
+
+# 3) Abandoned leskhoz RD
+df_collapse <- df_ebal %>%
+  filter(leskhoz_present == 0 | (leskhoz_present == 1 & leskhoz_good == 0)) %>%
+  mutate(leskhoz_bad_dist = if_else(leskhoz_present == 1 & leskhoz_good == 0,
+                                    leskhoz_dist, -leskhoz_dist)) %>%
+  make_collapse(leskhoz_bad_dist)
+
+rd_args_1  <- list(c = 0, p = 0, q = 1, h = c(0.438, 0.438),
+                   deriv = 0, kernel = "uniform")
+rkd_args_1 <- list(c = 0, p = 3, q = 4, h = c(0.438, 0.438),
+                   deriv = 1, kernel = "uniform")
+
+res1 <- run_rd(df_collapse, rd_args_1, rkd_args_1, label = "Abandoned Leskhoz")
+summary(res1$rd)
+summary(res1$rkd)
+
+# 4) Good-gov leskhoz RD
+df_collapse2 <- df_ebal %>%
+  filter(leskhoz_present == 0 | (leskhoz_present == 1 & leskhoz_good == 1)) %>%
+  mutate(goodgov_dist = if_else(leskhoz_good == 1, leskhoz_dist, -leskhoz_dist)) %>%
+  make_collapse(goodgov_dist)
+
+rd_args_2 <- list(c = 0, p = 0, q = 1, h = c(0.438, 0.438),
+                  deriv = 0, kernel = "uniform")
+
+res2 <- run_rd(df_collapse2, rd_args_2, label = "Good-Gov Leskhoz")
+summary(res2$rd)
+```
+
+```{r, RD-sanity-test}
+# The RD estimating equation uses a local constant estimator to estimate the treatment effect. This can be expressed as \Delta \text{NDVI}_{i} = \mu + \tau\, L_i + \varepsilon_{i}, which incidentally is the exact structure of a simple linear regression model with a binary indicator as the regressor. We can replicate that easily using the lm() function in base R as a sanity check:
+leskhoz_rd_test <- df_collapse[df_collapse$dist_km > -0.438, ]
+leskhoz_rd_test <- leskhoz_rd_test %>% mutate(
+  leskhoz = if_else(dist_km < 0, 0, 1)
+)
+test_lm <- lm(delta_ndvi ~ leskhoz, data = leskhoz_rd_test)
+summary(test_lm)
+# We do not cluster our standard errors here or use entropy balancing weights, but the similarity in the point estimates is a helpful sanity check.
+```
+
+```{r, extract-RD-coefficients}
+rd <- list(
+  # All-leskhoz RD (local constant at boundary)
+  les_rd = list(
+    est = res1$rd$coef[1],
+    se  = res1$rd$se[1],
+    lo  = res1$rd$ci[1, 1],
+    hi  = res1$rd$ci[1, 2]
+  ),
+  # All-leskhoz RKD (kink at boundary)
+  les_rkd = list(
+    est = res1$kink_est,
+    se  = res1$kink_se,
+    lo  = res1$kink_est - 1.96 * res1$kink_se,
+    hi  = res1$kink_est + 1.96 * res1$kink_se
+  ),
+  # All-leskhoz ATT (kink × mean interior distance)
+  les_att = list(
+    est = res1$att,
+    se  = res1$att_se,
+    lo  = res1$att - 1.96 * res1$att_se,
+    hi  = res1$att + 1.96 * res1$att_se
+  ),
+  # Good-gov leskhoz RD
+  goodgov_rd = list(
+    est = res2$rd$coef[1],
+    se  = res2$rd$se[1],
+    lo  = res2$rd$ci[1, 1],
+    hi  = res2$rd$ci[1, 2]
+  ),
+  # Mean interior distance (shared input to ATT)
+  mean_interior_dist = res1$mean_d
+)
+```
+
+### 4.2.1 RD controls
+
+```{r, RD-controls}
+# Re-estimate the regression discontinuity with additional covariates included as controls (elevation, slope, distance to the nearest large river, distance to the nearest village). These are included using rdrobust's 'covs' argument.
+
+# 1) Pixel-level covariates, keyed on the relabelled pixel_id in panel.rds
+pixel_covariates <- readRDS(here("assets", "pixel_covariates.rds"))
+
+rd_cov_labels <- c(
+  elev_m          = "Elevation",
+  slope_deg       = "Slope",
+  river_dist_km   = "Distance to river",
+  village_dist_km = "Distance to village"
+)
+
+# Column (1) is the baseline, (2)-(5) add one control each, (6) adds all four
+rd_cov_specs <- c(list(character(0)),
+                  as.list(names(rd_cov_labels)),
+                  list(names(rd_cov_labels)))
+
+# 2) One RD with an optional set of controls, on the complete-case sample so every column uses the same pixels
+run_rd_cov <- function(df, rd_args, covs = character(0)) {
+  df <- df %>%
+    left_join(pixel_covariates, by = "pixel_id") %>%
+    filter(if_all(all_of(names(rd_cov_labels)), is.finite))
+
+  args <- c(list(y = df$delta_ndvi, x = df$dist_km,
+                 weights = df$ebal_weight, cluster = df$hex_id), rd_args)
+  if (length(covs) > 0) args$covs <- as.matrix(df[, covs])
+
+  do.call(rdrobust, args)
+}
+
+rd_ctrl <- list(
+  unmanaged = lapply(rd_cov_specs, function(v) run_rd_cov(df_collapse,  rd_args_1, v)),
+  managed   = lapply(rd_cov_specs, function(v) run_rd_cov(df_collapse2, rd_args_2, v))
+)
+
+# 3) LaTeX table, following the layout of create_latex_table() (tables/estimates.tex)
+create_rd_controls_table <- function(rd_ctrl, specs, d_est = 3, se_label = "Hexbin (5\\,km)",
+                                     col_names = c("Baseline", "Elevation", "Slope",
+                                                   "River distance", "Village distance",
+                                                   "All controls"),
+                                     output_path = NULL) {
+
+  stars <- function(p) dplyr::case_when(
+    p < 0.01 ~ "***",
+    p < 0.05 ~ "**",
+    p < 0.10 ~ "*",
+    TRUE     ~ ""
+  )
+
+  # Conventional rdrobust estimate, as reported in tables/estimates.tex
+  fmt_rd <- function(rd) {
+    list(coef = sprintf(paste0("%.", d_est, "f%s"), rd$coef[1], stars(rd$pv[1])),
+         se   = sprintf(paste0("(%.", d_est, "f)"),  rd$se[1]))
+  }
+
+  n_col <- length(specs)
+  row   <- function(label, cells) paste0(label, " & ", paste(cells, collapse = " & "), " \\\\\n")
+
+  coef_block <- function(label, fits) {
+    f <- lapply(fits, fmt_rd)
+    paste0(row(label, vapply(f, `[[`, "", "coef")),
+           sub("\\\\\\\\\n$", "\\\\\\\\[0.5ex]\n",
+               row("", vapply(f, `[[`, "", "se"))))
+  }
+
+  control_rows <- vapply(names(rd_cov_labels), function(v) {
+    row(paste0("\\quad ", rd_cov_labels[[v]]),
+        ifelse(vapply(specs, function(s) v %in% s, logical(1)), "Yes", "--"))
+  }, character(1))
+
+  rd_n  <- function(fits) vapply(fits, function(o) format(sum(o$N), big.mark = ","), "")
+  rd_bw <- function(fits) vapply(fits, function(o) sprintf("%.3f km", o$bws[1, 1]), "")
+
+  l <- paste0(
+    "\\begin{landscape}\\begin{table}[!hbp]\n",
+    "\\centering\n",
+    "\\caption{Regression Discontinuity Estimates with Geographic Controls}\n",
+    "\\label{tab:rd_controls}\n",
+    "\\resizebox{\\ifdim\\width>\\linewidth\\linewidth\\else\\width\\fi}{!}{\n",
+    "\\begin{tabular}[t]{l", strrep("c", n_col), "}\n",
+    "\\toprule\\toprule\n",
+    row("", sprintf("(%d)", seq_len(n_col))),
+    row("", col_names),
+    "\\midrule\n",
+
+    coef_block("Additional effect in unmanaged commons", rd_ctrl$unmanaged),
+    coef_block("Additional effect in managed commons",   rd_ctrl$managed),
+
+    "\\midrule\n",
+    "\\multicolumn{", n_col + 1, "}{l}{\\textit{Controls:}} \\\\\n",
+    paste(control_rows, collapse = ""),
+    "\\midrule\n",
+    row("Observations (unmanaged)", rd_n(rd_ctrl$unmanaged)),
+    row("Observations (managed)",   rd_n(rd_ctrl$managed)),
+    row("Bandwidth",                rd_bw(rd_ctrl$unmanaged)),
+    row("SE",                       rep(se_label, n_col)),
+    "\\bottomrule\\bottomrule\n",
+    "\\end{tabular}}\n",
+
+    "\\par\\vspace{0.5ex}\n",
+    "\\parbox{\\linewidth}{\\small\\textit{Notes:} ",
+    "Each cell reports the regression discontinuity estimate at the ",
+    "\\textit{leskhoz} boundary from Equation~\\ref{eq:panel_rd}, using the same bandwidth, ",
+    "uniform kernel and entropy balancing weights as Table~\\ref{treatment_effects}. ",
+    "Column (1) reproduces the baseline estimates. Columns (2)--(5) include one ",
+    "time-invariant pixel covariate at a time, and column (6) includes all four, ",
+    "following \\citet{calonico_regression_2019}. ",
+    "Distances are in km to the nearest large river and the nearest village. ",
+    "Standard errors are in parentheses, clustered using 5\\,km hexbins. ",
+    "\\mbox{*** $p<0.01$, ** $p<0.05$, * $p<0.10$.}}\n",
+    "\\end{table}\n",
+    "\\end{landscape}\n"
+  )
+
+  if (!is.null(output_path)) writeLines(l, output_path)
+  invisible(l)
+}
+
+create_rd_controls_table(rd_ctrl, rd_cov_specs,
+                         output_path = here("tables", "rd_controls.tex"))
+```
+
+
+### 4.2.2 RD plotting
+
+```{r, plot-RD}
+# 1) Bin fitter: every branch returns the same columns, so unnest() cannot produce a ragged frame
+fit_bin <- function(d, min_n = 2, min_G = 3) {
+
+  d <- filter(d, is.finite(delta_ndvi), is.finite(ebal_weight), ebal_weight > 0)
+  G <- n_distinct(d$hex_id)
+
+  bare <- function() tibble(
+    mean_ndvi = if (nrow(d)) weighted.mean(d$delta_ndvi, d$ebal_weight) else NA_real_,
+    se_ndvi   = NA_real_,
+    ci_lo     = NA_real_,
+    ci_hi     = NA_real_,
+    dof       = NA_real_,
+    n         = nrow(d),
+    G         = G
+  )
+
+  if (nrow(d) < min_n || G < min_G) return(bare())
+
+  m <- try(lm_robust(delta_ndvi ~ 1, data = d, clusters = hex_id,
+                     weights = ebal_weight, se_type = "CR2"), silent = TRUE)
+  if (inherits(m, "try-error")) return(bare())
+
+    tibble(
+    mean_ndvi = m$coefficients[[1]],
+    se_ndvi   = m$std.error[[1]],
+    ci_lo     = m$coefficients[[1]] - 1.96 * m$std.error[[1]],
+    ci_hi     = m$coefficients[[1]] + 1.96 * m$std.error[[1]],
+    dof       = m$df[[1]],
+    n         = nrow(d),
+    G         = G
+  )
+}
+
+# 2) Prepare the data for plotting
+make_plot_data <- function(df, dist_km_range = c(-2.5, 1.0), bin_width = 0.030,
+                           min_n = 2, min_G = 2) {
+
+  breaks <- seq(dist_km_range[1], dist_km_range[2], by = bin_width)
+
+  df %>%
+    mutate(bin = cut(dist_km, breaks = breaks)) %>%
+    filter(!is.na(bin)) %>%
+    nest(data = -bin) %>%
+    mutate(
+      mean_dist = map_dbl(data, ~ mean(.x$dist_km, na.rm = TRUE)),
+      fit       = map(data, ~ fit_bin(.x, min_n = min_n, min_G = min_G))
+    ) %>%
+    unnest(fit) %>%
+    mutate(supported = is.finite(ci_lo) & is.finite(ci_hi)) %>%
+    select(bin, mean_dist, mean_ndvi, se_ndvi, ci_lo, ci_hi, dof, n, G, supported) %>%
+    arrange(mean_dist)
+}
+
+# 3) plot_rd
+plot_rd <- function(plot_data,
+                    treated_label,
+                    accent_color,
+                    label_color    = accent_color,
+                    panel_label    = NULL,
+                    x_label        = "Distance to boundary (km)",
+                    xlim           = c(-1.5, 0.5),
+                    ylim           = c(-0.2, 0.2),
+                    smooth_right   = "loess",
+                    label_y_offset = 0.1) {
+
+  y_max <- max(plot_data$mean_ndvi, na.rm = TRUE)
+
+  p <- ggplot(plot_data, aes(x = mean_dist, y = mean_ndvi)) +
+
+    annotate("rect", xmin = 0, xmax = Inf, ymin = -Inf, ymax = Inf,
+             fill = accent_color, alpha = 0.05) +
+    geom_vline(xintercept = 0, linetype = "solid", color = accent_color) +
+
+    annotate("text", x = 0, y = y_max - label_y_offset,
+             label = treated_label, hjust = -0.1, vjust = 1.5, color = label_color) +
+    annotate("text", x = 0, y = y_max - label_y_offset,
+             label = "Control", hjust = 1.3, vjust = 1.5, color = "black") +
+
+    # bars only where an interval exists
+    geom_errorbar(data = ~ filter(.x, supported),
+                  aes(ymin = ci_lo, ymax = ci_hi),
+                  color = "black", width = 0.02, linewidth = 0.4) +
+
+    # filled = interval defined; hollow (white-filled) = single cluster
+    geom_point(aes(shape = supported),
+               color = "black", fill = "white", size = 1.5, stroke = 0.5) +
+    scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 21),
+                       breaks = c(TRUE, FALSE), guide = "none") +
+
+    geom_smooth(data = ~ filter(.x, mean_dist < 0),
+                method = "loess", formula = y ~ x,
+                se = FALSE, color = "blue", linewidth = 1) +
+    geom_smooth(data = ~ filter(.x, mean_dist >= 0),
+                method = smooth_right, formula = y ~ x,
+                se = FALSE, color = "blue", linewidth = 1) +
+
+    coord_cartesian(xlim = xlim, ylim = ylim) +
+    labs(x = x_label, y = "\u0394NDVI (Post \u2013 Pre)") +
+    theme_minimal() +
+    theme(
+      panel.border       = element_rect(color = "black", fill = NA, linewidth = 1),
+      axis.text.y        = element_text(size = 12, color = "black", angle = 90, hjust = 0.5),
+      axis.text.x        = element_text(size = 11, color = "black"),
+      panel.grid.major.x = element_line(linetype = "dotted", color = "gray70"),
+      panel.grid.minor.x = element_blank(),
+      panel.grid.major.y = element_line(linetype = "dotted", color = "gray70"),
+      panel.grid.minor.y = element_blank(),
+      legend.position    = "none",
+      plot.margin        = margin(t = 0, r = 5.5, b = 5.5, l = 5.5)
+    )
+
+  if (!is.null(panel_label)) {
+    p <- p + annotate("text", x = -Inf, y = Inf, label = panel_label,
+                      size = 7, fontface = "bold", vjust = 1.5, hjust = -0.5)
+  }
+  p
+}
+
+# 4) Count strip
+plot_count_strip <- function(plot_data,
+                             xlim         = c(-1.5, 0.5),
+                             bin_width    = 0.06,
+                             bar_fill     = "grey45",
+                             accent_color = NA) {
+
+  ggplot(plot_data, aes(x = mean_dist, y = n)) +
+    {if (!is.na(accent_color))
+      annotate("rect", xmin = 0, xmax = Inf, ymin = -Inf, ymax = Inf,
+               fill = accent_color, alpha = 0.05)} +
+    geom_col(width = bin_width, fill = bar_fill) +
+    geom_vline(xintercept = 0,
+               colour = ifelse(is.na(accent_color), "grey40", accent_color),
+               linewidth = 0.4) +
+    scale_y_continuous(trans  = "log10",
+                       breaks = c(1, 10, 100, 1000),
+                       labels = c("1", "10", "100", "1k"),
+                       expand = expansion(mult = c(0, 0.05))) +
+    coord_cartesian(xlim = xlim) +
+    labs(y = "Pixels") +
+    theme_minimal() +
+    theme(
+      axis.title.x       = element_blank(),
+      axis.text.x        = element_blank(),
+      axis.ticks.x       = element_blank(),
+      axis.title.y       = element_text(size = 8, colour = "grey25"),
+      axis.text.y        = element_text(size = 7, colour = "grey25"),
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor   = element_blank(),
+      panel.grid.major.y = element_line(linetype = "dotted", colour = "gray80"),
+      panel.border       = element_blank(),
+      plot.margin        = margin(t = 2, r = 5.5, b = 1, l = 5.5)
+    )
+}
+
+# 5) Stack
+attach_strip <- function(main, strip, strip_height = 1, main_height = 6) {
+  strip / main + plot_layout(heights = c(strip_height, main_height))
+}
+
+# 6) Build
+xlim <- c(-1.5, 0.5)
+
+pd1 <- make_plot_data(df_collapse)
+pd2 <- make_plot_data(df_collapse2)
+
+# Print diagnositics
+print(pd1 %>% filter(mean_dist >= 0) %>%
+        select(mean_dist, n, G, dof, se_ndvi, ci_lo, ci_hi, supported), n = Inf)
+print(pd2 %>% filter(mean_dist >= 0) %>%
+        select(mean_dist, n, G, dof, se_ndvi, ci_lo, ci_hi, supported), n = Inf)
+cat(sprintf("Hollow (undefined SE): A = %d of %d, B = %d of %d\n",
+            sum(!pd1$supported), nrow(pd1), sum(!pd2$supported), nrow(pd2)))
+
+# Shared y-range
+ci_bounds <- c(pd1$ci_lo, pd1$ci_hi, pd2$ci_lo, pd2$ci_hi)
+pt_range  <- range(c(pd1$mean_ndvi, pd2$mean_ndvi), na.rm = TRUE)
+ylim <- range(c(pd1$ci_lo, pd1$ci_hi, pd1$mean_ndvi,
+                pd2$ci_lo, pd2$ci_hi, pd2$mean_ndvi), na.rm = TRUE) + c(-0.01, 0.01)
+ylim <- as.numeric(ylim)
+rd1_main <- plot_rd(pd1,
+  treated_label  = "Treated (unmanaged)",
+  accent_color   = "red",
+  label_color    = "darkred",
+  panel_label    = "A",
+  x_label        = "Distance to unmanaged leskhoz boundary (km)",
+  xlim = xlim, ylim = ylim,
+  smooth_right   = "loess",
+  label_y_offset = -0.1)
+
+rd2_main <- plot_rd(pd2,
+  treated_label  = "Treated (managed)",
+  accent_color   = "#feb24c",
+  label_color    = "#cc7f12",
+  panel_label    = "B",
+  x_label        = "Distance to managed leskhoz boundary (km)",
+  xlim = xlim, ylim = ylim,
+  smooth_right   = "lm",
+  label_y_offset = 0.1)
+
+rd1_plot <- attach_strip(rd1_main, plot_count_strip(pd1, xlim = xlim, accent_color = "red"))
+rd2_plot <- attach_strip(rd2_main, plot_count_strip(pd2, xlim = xlim, accent_color = "#feb24c"))
+
+# 7) Save
+fig_dir <- here("figures")
+walk2(list(rd1_plot, rd2_plot),
+      file.path(fig_dir, c("leskhoz_RD.png", "goodgov_RD.png")),
+      \(p, f) ggsave(f, p, width = 7.5, height = 4.05, dpi = 600))
+```
+
+## 4.3 Summary
+
+### 4.3.1 ATE table
+
+```{r, estimate-ATE}
+# Post-period DiD + RD results table
+
+cfg <- list(
+  periods = 0:10,   # post window; event years beyond max() are dropped
+  d_est   = 3       # decimal places on coefficients
+)
+
+# 1) Estimation sample: post = 1 for event years 0-10, 0 for all pre-treatment years
+df_est <- df_ebal %>%
+  dplyr::filter(event_time <= max(cfg$periods)) %>%
+  dplyr::mutate(post = as.integer(event_time >= min(cfg$periods)))
+
+# 2) Baseline conflict effect
+est_indicator <- feols(
+  ndvi ~ post:treated +
+         precip + temp + precip_lag1 + doy_sin + doy_cos |
+         pixel_id + year^cluster,
+  data    = df_est,
+  weights = ~ebal_weight,
+  cluster = ~hex_id
+)
+
+# 3) Tenure-specific effects (preferred specification)
+est_les_indicator <- feols(
+  ndvi ~ post:treated + post:leskhoz_present + post:treated_leskhoz_good +
+         precip + temp + precip_lag1 |
+         pixel_id + year^cluster,
+  data    = df_est,
+  weights = ~ebal_weight,
+  cluster = ~hex_id
+)
+
+# 4) Coefficient extraction
+pull_coef <- function(model, term) {
+  ct  <- as.data.frame(summary(model)$coeftable)
+  nms <- rownames(ct)
+  i   <- match(term, nms)
+
+  if (is.na(i)) {
+    parts <- strsplit(term, ":", fixed = TRUE)[[1]]
+    hit   <- which(vapply(nms, function(n) {
+      np <- strsplit(n, ":", fixed = TRUE)[[1]]
+      length(np) == length(parts) && setequal(np, parts)
+    }, logical(1)))
+    if (length(hit) != 1L)
+      stop("Could not locate '", term, "'. Terms present: ",
+           paste(nms, collapse = ", "))
+    i <- hit
+  }
+
+  list(estimate = ct[i, 1], std.error = ct[i, 2], p.value = ct[i, 4])
+}
+```
+
+```{r, ATE-table}
+# 1) Table builder
+create_latex_table <- function(est_base, est_les,
+                               rd_all, rd_good,
+                               rd_all_r2   = NULL,
+                               rd_good_r2  = NULL,
+                               periods     = cfg$periods,
+                               d_est       = cfg$d_est,
+                               se_label    = "Hexbin (5km)",
+                               output_path = NULL) {
+
+  # formatting
+  stars <- function(p) dplyr::case_when(
+    p < 0.01 ~ "***",
+    p < 0.05 ~ "**",
+    p < 0.10 ~ "*",
+    TRUE     ~ ""
+  )
+
+  fmt <- function(x) {
+    if (is.null(x) || is.na(x$estimate)) return(list(coef = "", se = ""))
+    list(coef = sprintf(paste0("%.", d_est, "f%s"), x$estimate, stars(x$p.value)),
+         se   = sprintf(paste0("(%.", d_est, "f)"),  x$std.error))
+  }
+
+  # Conventional rdrobust estimate, reported on its native scale.
+  fmt_rd <- function(rd_obj) {
+    if (is.null(rd_obj)) return(list(coef = "", se = ""))
+    fmt(list(estimate  = rd_obj$rd$coef[1],
+             std.error = rd_obj$rd$se[1],
+             p.value   = rd_obj$rd$pv[1]))
+  }
+
+  empty <- list(coef = "", se = "")
+
+  # coefficients
+  c1_avg     <- fmt(pull_coef(est_base, "post:treated"))
+  c2_private <- fmt(pull_coef(est_les,  "post:treated"))
+  c2_commons <- fmt(pull_coef(est_les,  "post:leskhoz_present"))
+  c2_mgmt    <- fmt(pull_coef(est_les,  "post:treated_leskhoz_good"))
+  c2_mgmt_priv <- local({
+  
+  b <- coef(est_les); V <- vcov(est_les)
+  
+  resolve <- function(term, nms) {
+      i <- match(term, nms)
+      if (is.na(i)) {
+        parts <- strsplit(term, ":", fixed = TRUE)[[1]]
+        hit   <- which(vapply(nms, function(n) {
+          np <- strsplit(n, ":", fixed = TRUE)[[1]]
+          length(np) == length(parts) && setequal(np, parts)
+        }, logical(1)))
+        if (length(hit) != 1L)
+          stop("Could not locate '", term, "' for the beta+gamma row.")
+        i <- hit
+      }
+      nms[i]
+    }
+    k <- vapply(c("post:leskhoz_present", "post:treated_leskhoz_good"),
+                resolve, character(1), nms = names(b), USE.NAMES = FALSE)
+    est <- sum(b[k]); se <- sqrt(sum(V[k, k]))
+    fmt(list(estimate = est, std.error = se,
+             p.value  = 2 * pnorm(-abs(est / se))))
+  })
+
+  rd_commons <- fmt_rd(rd_all)    # res1 -> column (3), beta
+  rd_mgmt    <- fmt_rd(rd_good)   # res2 -> column (4), beta + gamma
+
+  # goodness of fit
+  obs <- function(m) format(m$nobs, big.mark = ",")
+  r2  <- function(m) sprintf("%.5f", fixest::r2(m, "r2"))
+  wr2 <- function(m) sprintf("%.5f", fixest::r2(m, "wr2"))
+
+  # Format the RD R-squared, or "--" when absent
+  rd_r2_fmt <- function(val) {
+    if (is.null(val) || is.na(val)) return("--")
+    sprintf("%.5f", val)
+  }
+
+  # Use $rd$N_h instead of $rd$N to report the effective (in-bandwidth) N
+  rd_n  <- function(o) format(sum(o$rd$N), big.mark = ",")
+  rd_bw <- function(o) sprintf("%.3f km", o$rd$bws[1, 1])
+
+  # one coefficient row-pair across the four columns
+  coef_block <- function(label, col1, col2, col3, col4) {
+    paste0(
+      label, " & ", col1$coef, " & ", col2$coef, " & ", col3$coef,
+             " & ", col4$coef, " \\\\\n",
+      " & ",  col1$se,   " & ", col2$se,   " & ", col3$se,
+              " & ", col4$se,   " \\\\[0.5ex]\n"
+    )
+  }
+
+  period_note <- sprintf("event years %d--%d", min(periods), max(periods))
+
+  # LaTeX
+  l <- paste0(
+    "\\begin{table*}[htbp]\n",
+    "\\centering\n",
+    "\\caption{Average Post-Treatment Effects: Conflict and Land Tenure}\n",
+    "\\label{treatment_effects}\n",
+    # resizebox wraps only the tabular
+    "\\resizebox{\\ifdim\\width>\\linewidth\\linewidth\\else\\width\\fi}{!}{\n",
+    "\\begin{tabular}{lcccc}\n",
+    "\\toprule\\toprule\n",
+    " & \\multicolumn{2}{c}{Difference-in-Differences}",
+    " & \\multicolumn{2}{c}{Regression Discontinuity} \\\\\n",
+    "\\cmidrule(lr){2-3} \\cmidrule(lr){4-5}\n",
+    " & (1) & (2) & (3) & (4) \\\\\n",
+    "\\midrule\n",
+
+    coef_block("Average conflict effect",
+               c1_avg, empty,      empty,      empty),
+    coef_block("Effect in private land",
+               empty,  c2_private, empty,      empty),
+    coef_block("Additional effect in unmanaged commons",
+               empty,  c2_commons,   rd_commons, empty),
+    coef_block("Additional effect in managed commons",
+               empty,  c2_mgmt, empty,      rd_mgmt),
+
+    "\\midrule\n",
+    "\\multicolumn{5}{l}{\\textit{Fixed Effects:}} \\\\\n",
+    "\\quad Pixel FE             & Yes & Yes & -- & -- \\\\\n",
+    "\\quad Year-village pair FE & Yes & Yes & -- & -- \\\\\n",
+    "\\midrule\n",
+    "Observations & ", obs(est_base),  " & ", obs(est_les),
+                  " & ", rd_n(rd_all), " & ", rd_n(rd_good),  " \\\\\n",
+                  
+    # R-squared row, using the RD R-squared arguments
+    "$R^2$        & ", r2(est_base),   " & ", r2(est_les),
+                  " & ", rd_r2_fmt(rd_all_r2), " & ", rd_r2_fmt(rd_good_r2), " \\\\\n",
+                  
+    "Within $R^2$ & ", wr2(est_base),  " & ", wr2(est_les),
+                  " & -- & -- \\\\\n",
+    "Bandwidth    & -- & -- & ", rd_bw(rd_all), " & ", rd_bw(rd_good),
+                  " \\\\\n",
+    "SE           & ", se_label, " & ", se_label, " & ", se_label,
+                  " & ", se_label, " \\\\\n",
+    "\\bottomrule\\bottomrule\n",
+    "\\end{tabular}}\n",        
+    "\\par\\vspace{0.5ex}\n",
+    "\\parbox{\\linewidth}{\\small\\textit{Notes:} ",
+    "Columns (1)--(2) report difference-in-differences estimates on a single ",
+    "post-conflict indicator covering ", period_note, ", estimated using the ",
+    "entropy-balanced sample. ",
+    "Column (1) gives the average conflict effect. In Column (2) the first reported ",
+    "term identifies the effect on private land, which is $\\beta_{\\kappa}$ in Equation~",
+    "\\ref{eq:leskhoz_interact}, and the remaining rows give ",
+    "the additional marginal effect inside unmanaged commons (\\textit{leskhoz}) and ",
+    "the locally managed commons. These are $\\theta_{\\kappa}$ and $\\zeta_{\\kappa}$ ",
+    "in Equation~\\ref{eq:leskhoz_interact}. ",
+    "Columns (3)--(4) report RD estimates at the \\textit{leskhoz} ",
+    "boundary from two separate models estimated using Equation~\\ref{eq:panel_rd}. ",
+    "The estimate in Column (3) gives the additional effect in unmanaged commons ",
+    "relative to private land, which is conceptually comparable to $\\theta_{\\kappa}$ ",
+    "in Equation~\\ref{eq:leskhoz_interact}. The estimate in Column (4) gives ",
+    "the additional effect in managed commons relative to private land, ",
+    "which is conceptually comparable to $\\theta_{\\kappa} + \\zeta_{\\kappa}$ ",
+    "in Equation~\\ref{eq:leskhoz_interact}. ",
+    "Standard errors are in parentheses, clustered using 5\\,km hexbins. ",
+    "\\mbox{*** $p<0.01$, ** $p<0.05$, * $p<0.10$.}}\n",
+    "\\end{table*}\n"
+  )
+
+  if (!is.null(output_path)) writeLines(l, output_path)
+  invisible(l)
+}
+
+# 2) Call the function to build the table
+create_latex_table(est_indicator, est_les_indicator,
+                   rd_all      = res1,
+                   rd_good     = res2,
+                   rd_all_r2   = res1$r2,
+                   rd_good_r2  = res2$r2,
+                   output_path = here("tables", "estimates.tex"))
+```
+
+
+### 4.3.2 Effect size
+
+```{r, effect-size}
+# Locate a coefficient by name
+find_term <- function(nms, term) {
+
+  i <- match(term, nms)
+  if (!is.na(i)) return(nms[i])
+
+  parts <- strsplit(term, ":", fixed = TRUE)[[1]]
+
+  hit <- which(vapply(nms, function(n) {
+    np <- strsplit(n, ":", fixed = TRUE)[[1]]
+    length(np) == length(parts) && setequal(np, parts)
+  }, logical(1)))
+  if (length(hit) == 1L) return(nms[hit])
+
+  # Alternative lookup 
+  hit <- which(vapply(nms, function(n) {
+  np <- strsplit(n, ":", fixed = TRUE)[[1]]
+  length(np) == length(parts) &&
+    all(vapply(parts, function(p) any(startsWith(np, p)), logical(1)))
+  }, logical(1)))
+  if (length(hit) == 1L) return(nms[hit])
+
+  NA_character_
+}
+
+compute_effect_sizes <- function(model, df,
+                                 pre_window   = NULL,
+                                 equiv_margin = 0.01,   # NDVI units, used by the TOST equivalence test below
+                                 dof          = NULL,
+                                 verbose      = TRUE,
+                                 terms = list(
+                                   conflict  = "post:treated",
+                                   leskhoz   = "post:leskhoz_present",
+                                   cont_mgmt = "post:treated_leskhoz_good"
+                                 )) {
+
+  b   <- coef(model)
+  V   <- vcov(model)
+  nms <- names(b)
+
+  # Degrees of freedom for t-tests
+  if (is.null(dof)) {
+    dof <- tryCatch(fixest::degrees_freedom(model, type = "t"),
+                    error = function(e) Inf)
+    if (!is.numeric(dof) || length(dof) != 1L || is.na(dof) || dof <= 0)
+      dof <- Inf
+  }
+
+  # Resolve each term once
+  resolved <- vapply(terms, find_term, character(1), nms = nms)
+  absent   <- names(resolved)[is.na(resolved)]
+  if (length(absent) && verbose)
+    message("compute_effect_sizes(): ", paste(absent, collapse = ", "),
+            " absent from model; combinations involving them return NA.")
+
+  # Pre-treatment mean/SD in treated pixels
+  pre_df <- dplyr::filter(df, treated == 1, event_time < 0)
+  if (!is.null(pre_window))
+    pre_df <- dplyr::filter(pre_df, event_time %in% pre_window)
+
+  pre <- dplyr::summarise(pre_df,
+                          mu = mean(ndvi, na.rm = TRUE),
+                          sd = sd(ndvi,   na.rm = TRUE))
+
+  na_result <- function() {
+    na <- NA_real_
+    list(est = na, se = na, t = na, p = na, pct = na, pct_se = na,
+         cohen_d = na, cohen_se = na)
+  }
+
+  # Arbitrary signed linear combination of the resolved terms
+  lincom <- function(w) {
+
+    if (is.character(w)) w <- setNames(rep(1, length(w)), w)
+
+    sel <- resolved[names(w)]
+    if (anyNA(sel)) return(na_result())
+    sel <- unname(sel)
+
+    est <- sum(w * b[sel])
+    se  <- sqrt(as.numeric(t(w) %*% V[sel, sel, drop = FALSE] %*% w))
+    tst <- est / se
+
+    list(est      = est,
+         se       = se,
+         t        = tst,
+         p        = 2 * pt(-abs(tst), df = dof),      # two-sided, H0: c'b = 0
+         pct      = est / pre$mu * 100,
+         pct_se   = se  / pre$mu * 100,
+         cohen_d  = est / pre$sd,
+         cohen_se = se  / pre$sd)
+  }
+
+  # Two one-sided tests (TOST) for equivalence within +/- margin
+  tost <- function(x, margin) {
+
+    if (is.na(x$est))
+      return(list(margin = margin, p = NA_real_,
+                  ci_lo = NA_real_, ci_hi = NA_real_, equivalent = NA))
+
+    p_lo <- pt((x$est + margin) / x$se, df = dof, lower.tail = FALSE)
+    p_hi <- pt((x$est - margin) / x$se, df = dof, lower.tail = TRUE)
+    p    <- max(p_lo, p_hi)
+
+    list(margin     = margin,
+         p          = p,
+         ci_lo      = x$est - qt(0.95, df = dof) * x$se,   # 90% CI
+         ci_hi      = x$est + qt(0.95, df = dof) * x$se,
+         equivalent = p < 0.05)
+  }
+
+  # Effects by tenure regime
+  private   <- lincom("conflict")                                     # b
+  unmanaged <- lincom(c(conflict = 1, leskhoz = 1))                   # b + th
+  managed   <- lincom(c(conflict = 1, leskhoz = 1, cont_mgmt = 1))    # b+th+ze
+
+  tests <- list(
+    dof = dof,
+    # H0: effect = 0, within each regime
+    private   = private,
+    unmanaged = unmanaged,
+    managed   = managed,
+    # H0: no difference between regimes. The first two are single coefficients (theta and zeta); only the third is a new linear combination.
+    unmanaged_vs_private = lincom("leskhoz"),
+    managed_vs_unmanaged = lincom("cont_mgmt"),
+    managed_vs_private   = lincom(c(leskhoz = 1, cont_mgmt = 1))
+  )
+
+  # Equivalence tests. 'managed' is the load-bearing one: it is what supports "conflict had no effect in managed commons" as a positive claim rather than as a failure to reject.
+  equiv <- list(
+    managed            = tost(tests$managed,            equiv_margin),
+    managed_vs_private = tost(tests$managed_vs_private, equiv_margin)
+  )
+
+  list(
+    conflict   = private,
+    leskhoz    = lincom("leskhoz"),
+    cont_mgmt  = lincom("cont_mgmt"),
+    # Aggregate (cumulative) effects
+    agg_les    = unmanaged,
+    agg_good   = managed,
+    # Tests
+    tests      = tests,
+    equiv      = equiv
+  )
+}
+
+# df_est, not df_ebal, so the pre-period denominator is drawn from exactly the rows the models were fit on.
+eff      <- compute_effect_sizes(est_les_indicator, df_est)
+eff_base <- compute_effect_sizes(est_indicator,     df_est)  # tenure slots NA
+```
+
+```{r, write-macros}
+# Built the write macros function
+write_macros <- function(eff, eff_base,
+                         output_path = "tables/macros.tex",
+                         d_est = 3) {
+
+  ci_lo  <- function(e) e$est - 1.96 * e$se
+  ci_hi  <- function(e) e$est + 1.96 * e$se
+  pci_lo <- function(e) e$pct - 1.96 * e$pct_se
+  pci_hi <- function(e) e$pct + 1.96 * e$pct_se
+
+  fmt  <- function(x, d = d_est) sprintf(paste0("%.", d, "f"), x) # d_est is sigfigs
+  fmtp <- function(x, d = 2) sprintf(paste0("%.", d, "f\\%%"), x)
+  fmtd <- function(x, d = 3) sprintf(paste0("%.", d, "f"), x)
+
+  fmtP <- function(x, d = 3) {
+    if (length(x) != 1L || is.na(x)) return("NA")
+    floor_val <- 10^(-d)
+    if (x < floor_val) paste0("< ", sprintf(paste0("%.", d, "f"), floor_val))
+    else               paste0("= ", sprintf(paste0("%.", d, "f"), x))
+  }
+
+  cmds <- list(
+    # DiD
+    # Baseline conflict effect (no interactions, avg across all pixels)
+    c("BaseConflictEst",     fmt(eff_base$conflict$est)),
+    c("BaseConflictSE",      fmt(eff_base$conflict$se)),
+    c("BaseConflictCILo",    fmt(ci_lo(eff_base$conflict))),
+    c("BaseConflictCIHi",    fmt(ci_hi(eff_base$conflict))),
+    c("BaseConflictPct",     fmtp(eff_base$conflict$pct)),
+    c("BaseConflictPctSE",   fmtp(eff_base$conflict$pct_se)),
+    c("BaseConflictCohenD",  fmtd(eff_base$conflict$cohen_d)),
+    c("BaseConflictP",       fmtP(eff_base$tests$private$p)),
+
+    # Non-leskhoz conflict effect
+    c("EBPreTrendP",         fmt(p_ebal)),
+    c("ConflictEst",         fmt(eff$conflict$est)),
+    c("ConflictSE",          fmt(eff$conflict$se)),
+    c("ConflictCILo",        fmt(ci_lo(eff$conflict))),
+    c("ConflictCIHi",        fmt(ci_hi(eff$conflict))),
+    c("ConflictPct",         fmtp(eff$conflict$pct)),
+    c("ConflictPctSE",       fmtp(eff$conflict$pct_se)),
+    c("ConflictPctCILo",     fmtp(pci_lo(eff$conflict))),
+    c("ConflictPctCIHi",     fmtp(pci_hi(eff$conflict))),
+    c("ConflictCohenD",      fmtd(eff$conflict$cohen_d)),
+    c("ConflictCohenDSE",    fmtd(eff$conflict$cohen_se)),
+    c("ConflictP",           fmtP(eff$tests$private$p)),
+
+    # Leskhoz interaction (incremental)
+    c("LeskhozEst",          fmt(eff$leskhoz$est)),
+    c("LeskhozSE",           fmt(eff$leskhoz$se)),
+    c("LeskhozCILo",         fmt(ci_lo(eff$leskhoz))),
+    c("LeskhozCIHi",         fmt(ci_hi(eff$leskhoz))),
+    c("LeskhozPct",          fmtp(eff$leskhoz$pct)),
+    c("LeskhozPctSE",        fmtp(eff$leskhoz$pct_se)),
+
+    # Cont. mgmt. interaction (incremental)
+    c("ContMgmtEst",         fmt(eff$cont_mgmt$est)),
+    c("ContMgmtSE",          fmt(eff$cont_mgmt$se)),
+    c("ContMgmtCILo",        fmt(ci_lo(eff$cont_mgmt))),
+    c("ContMgmtCIHi",        fmt(ci_hi(eff$cont_mgmt))),
+    c("ContMgmtPct",         fmtp(eff$cont_mgmt$pct)),
+    c("ContMgmtPctSE",       fmtp(eff$cont_mgmt$pct_se)),
+    c("ContMgmtCohenD",      fmtd(eff$cont_mgmt$cohen_d)),
+
+    # Aggregate: conflict + leskhoz
+    c("AggLeskhozEst",       fmt(eff$agg_les$est)),
+    c("AggLeskhozSE",        fmt(eff$agg_les$se)),
+    c("AggLeskhozPct",       fmtp(eff$agg_les$pct)),
+    c("AggLeskhozPctSE",     fmtp(eff$agg_les$pct_se)),
+    c("AggLeskhozP",         fmtP(eff$tests$unmanaged$p)),
+
+    # Aggregate: conflict + leskhoz + cont. mgmt.
+    c("AggGoodEst",          fmt(eff$agg_good$est)),
+    c("AggGoodCILo",         fmt(ci_lo(eff$agg_good))),
+    c("AggGoodCIHi",         fmt(ci_hi(eff$agg_good))),
+    c("AggGoodSE",           fmt(eff$agg_good$se)),
+    c("AggGoodPct",          fmtp(eff$agg_good$pct)),
+    c("AggGoodPctSE",        fmtp(eff$agg_good$pct_se)),
+    c("AggGoodP",            fmtP(eff$tests$managed$p)),
+
+    # Pairwise differences between tenure regimes
+    c("DiffLesConflictEst",  fmt(eff$tests$unmanaged_vs_private$est)),
+    c("DiffLesConflictSE",   fmt(eff$tests$unmanaged_vs_private$se)),
+    c("DiffLesConflictP",    fmtP(eff$tests$unmanaged_vs_private$p)),
+
+    c("DiffGoodLesEst",      fmt(eff$tests$managed_vs_unmanaged$est)),
+    c("DiffGoodLesSE",       fmt(eff$tests$managed_vs_unmanaged$se)),
+    c("DiffGoodLesP",        fmtP(eff$tests$managed_vs_unmanaged$p)),
+
+    c("DiffGoodConflict",    fmt(eff$tests$managed_vs_private$est)),  # kept alongside DiffGoodConflictEst for backward compatibility
+    c("DiffGoodConflictEst", fmt(eff$tests$managed_vs_private$est)),
+    c("DiffGoodConflictSE",  fmt(eff$tests$managed_vs_private$se)),
+    c("DiffGoodConflictP",   fmtP(eff$tests$managed_vs_private$p)),
+
+    # RD
+    # All-leskhoz RD
+    c("LesRDEst",         fmt(rd$les_rd$est)),
+    c("LesRDCILo",        fmt(rd$les_rd$lo)),
+    c("LesRDCIHi",        fmt(rd$les_rd$hi)),
+    c("LesRDSE",          fmt(rd$les_rd$se)),
+    # All-leskhoz ATT
+    c("LesATTEst",        fmt(rd$les_att$est)),
+    c("LesATTCILo",       fmt(rd$les_att$lo)),
+    c("LesATTCIHi",       fmt(rd$les_att$hi)),
+    c("LesATTSE",         fmt(rd$les_att$se)),
+    # Good-gov RD
+    c("GoodGovRDEst",     fmt(rd$goodgov_rd$est)),
+    c("GoodGovRDCILo",    fmt(rd$goodgov_rd$lo)),
+    c("GoodGovRDCIHi",    fmt(rd$goodgov_rd$hi)),
+    c("GoodGovRDSE",      fmt(rd$goodgov_rd$se))
+  )   
+
+  # Remove any NA/NaN before exporting to .tex
+  bad <- vapply(cmds, \(x) grepl("NA|NaN", x[2]), logical(1))
+  if (any(bad))
+    warning("Non-numeric value in macro(s): ",
+            paste(vapply(cmds[bad], `[[`, character(1), 1), collapse = ", "),
+            call. = FALSE)
+
+  lines <- sapply(cmds, \(x)
+    sprintf("\\newcommand{\\%s}{%s}", x[1], x[2])
+  )
+
+  writeLines(lines, output_path)
+  message("Macros written to ", output_path)
+  invisible(lines)
+}
+
+write_macros(eff, eff_base, here("tables", "macros.tex"))
+
+# Quick console check of the three regimes and their contrasts
+with(eff$tests, {
+  tab <- rbind(
+    private              = c(private$est,              private$se,              private$p),
+    unmanaged            = c(unmanaged$est,            unmanaged$se,            unmanaged$p),
+    managed              = c(managed$est,              managed$se,              managed$p),
+    unmanaged_vs_private = c(unmanaged_vs_private$est, unmanaged_vs_private$se, unmanaged_vs_private$p),
+    managed_vs_unmanaged = c(managed_vs_unmanaged$est, managed_vs_unmanaged$se, managed_vs_unmanaged$p),
+    managed_vs_private   = c(managed_vs_private$est,   managed_vs_private$se,   managed_vs_private$p)
+  )
+  colnames(tab) <- c("est", "se", "p")
+  print(round(tab, 4))
+  cat("\ndof:", dof, "\n")
+})
+
+cat("\nTOST, managed commons, margin +/-", eff$equiv$managed$margin, "NDVI\n")
+cat("  90% CI: [", round(eff$equiv$managed$ci_lo, 4), ",",
+    round(eff$equiv$managed$ci_hi, 4), "]\n")
+cat("  p =", signif(eff$equiv$managed$p, 3),
+    "->", if (isTRUE(eff$equiv$managed$equivalent))
+            "equivalent to zero within margin" else
+            "NOT equivalent; margin too tight or effect too imprecise", "\n")
+```
+
+## 4.4 ACME - Average causal mediation effect 
+
+```{r, village-irrigation-ACME}
+# 1) Settings
+post_window <- 0:10          # the periods averaged over
+min_pixels  <- 200           # drop treated villages with too few pixels to estimate
+z           <- 1.96
+
+acme_fill <- "#9ECAE1"       
+acme_ci   <- "#08519C"       
+ade_fill  <- "#D9D9D9"      
+ade_ci    <- "#525252"
+
+# Legend labels
+lab_ind <- "Indirect effect (irrigation)"
+lab_dir <- "Direct effect"
+
+# Plot geometry
+bar_h    <- 0.42             
+ci_h     <- 0.10             
+dot_size <- 1.2             
+
+# Callout label pointing at the dashed ATT line
+ate_lab      <- "Average treatment effect"
+ate_lab_y    <- 0.90         # vertical position
+ate_lab_size <- 2.8
+ate_lab_fmt  <- "%.3f"
+
+# Set FALSE for the journal version to move the numbers into the LaTeX caption instead
+show_caption <- FALSE
+
+# Dashed reference line
+ref_line <- if (exists("eff_base")) eff_base$conflict$est else NULL
+
+# Panel label x-position
+panel_x  <- NULL
+
+setDT(df_ebal)
+
+df_ebal[, post := as.integer(event_time %in% post_window)]
+
+# Drop event times beyond the post window
+df_est <- df_ebal[event_time <= max(post_window)]
+
+# Collapse every control village into one reference level
+df_est[, vfac := fifelse(treated == 1L, paste0("v", village_id), "control")]
+df_est[, vfac := relevel(factor(vfac), ref = "control")]
+
+# Clean small treated villages
+small <- df_est[treated == 1L, .(np = uniqueN(pixel_id)), by = vfac][np < min_pixels, vfac]
+if (length(small)) {
+  message("Dropping ", length(small), " treated villages with < ", min_pixels, " pixels.")
+  df_est <- df_est[!vfac %in% small]
+  df_est[, vfac := droplevels(vfac)]
+  df_est[, vfac := relevel(vfac, ref = "control")]
+}
+
+# 2) Mediator model
+med_v <- feols(
+  ndwi ~ i(vfac, post, ref = "control") +
+         precip + temp + precip_lag1 |
+         pixel_id + year^cluster,
+  data = df_est, weights = ~ebal_weight, cluster = ~hex_id
+)
+
+# 3) Outcome model
+out_v <- feols(
+  ndvi ~ i(vfac, post, ref = "control") + ndwi +
+         precip + temp + precip_lag1 |
+         pixel_id + year^cluster,
+  data = df_est, weights = ~ebal_weight, cluster = ~hex_id
+)
+
+# 4) Total-effect model (mediator omitted)
+tot_v <- feols(
+  ndvi ~ i(vfac, post, ref = "control") +
+         precip + temp + precip_lag1 |
+         pixel_id + year^cluster,
+  data = df_est, weights = ~ebal_weight, cluster = ~hex_id
+)
+
+# 5) Assemble the village table
+grab <- function(m, est_nm, se_nm) {
+  cf <- coef(m); s <- se(m)
+  keep <- grepl("^vfac::", names(cf))
+  out <- data.table(
+    village = sub(":post$", "", sub("^vfac::v", "", names(cf)[keep])),
+    e = unname(cf[keep]),
+    s = unname(s[keep])
+  )
+  setnames(out, c("e", "s"), c(est_nm, se_nm))
+  out[]
+}
+
+b_hat  <- unname(coef(out_v)["ndwi"])
+b_se   <- unname(se(out_v)["ndwi"])
+
+vil <- Reduce(function(x, y) merge(x, y, by = "village"),
+              list(grab(med_v, "a",   "se_a"),
+                   grab(out_v, "ade", "se_ade"),
+                   grab(tot_v, "tot_direct", "se_tot")))
+
+vil[, acme := a * b_hat]
+
+# Delta method for SEs
+vil[, se_acme := sqrt(b_hat^2 * se_a^2 + a^2 * b_se^2 + se_a^2 * b_se^2)]
+vil[, `:=`(acme_lo = acme - z * se_acme,
+           acme_hi = acme + z * se_acme)]
+
+vil[, total    := ade + acme]
+vil[, ade_lo   := ade - z * se_ade]
+vil[, ade_hi   := ade + z * se_ade]
+vil[, prop_med := acme / total]
+
+# The decomposition is algebraically exact in OLS, this should be ~1e-12
+message("max |ADE + ACME - total| = ",
+        signif(vil[, max(abs(total - tot_direct))], 3))
+
+# 6) How much of the visual spread is real heterogeneity
+w    <- 1 / vil$se_acme^2
+mu   <- sum(w * vil$acme) / sum(w)
+Q    <- sum(w * (vil$acme - mu)^2)
+tau2 <- max(0, (Q - (nrow(vil) - 1)) / (sum(w) - sum(w^2) / sum(w)))
+I2   <- max(0, (Q - (nrow(vil) - 1)) / Q)
+
+message(sprintf("Between-village SD of ACME: %.4f (tau) | I^2 = %.1f%% | pooled ACME = %.4f",
+                sqrt(tau2), 100 * I2, mu))
+
+# Empirical-Bayes shrunk estimates
+vil[, lambda  := tau2 / (tau2 + se_acme^2)]
+vil[, acme_eb := mu + lambda * (acme - mu)]
+
+# 7) The plot
+pd <- vil[order(total)]
+pd[, y := .I]
+
+pd[, grey_x0 := fifelse(sign(acme) == sign(ade), acme, 0)]
+pd[, grey_x1 := grey_x0 + ade]
+
+n_opp <- pd[sign(acme) != sign(ade), .N]
+message(sprintf("%d of %d villages have opposite-signed indirect and direct effects (%.0f%%).",
+                n_opp, nrow(pd), 100 * n_opp / nrow(pd)))
+
+# Dashed reference line
+ref_total <- if (!is.null(ref_line)) ref_line else
+  sum(pd$total / pd$se_tot^2) / sum(1 / pd$se_tot^2)
+
+# Shared plot extents
+x_rng  <- range(c(0, ref_total, pd$grey_x0, pd$grey_x1,
+                  pd$acme_lo, pd$acme_hi,
+                  pd$total - z * pd$se_tot, pd$total + z * pd$se_tot))
+x_span <- diff(x_rng)
+x_offset <- -0.01 * x_span
+n_v    <- nrow(pd)
+
+panel_label <- function(label, x = panel_x) {
+  if (is.null(x)) x <- x_rng[1] + 0.06 * x_span
+  annotate("text", x = x, y = Inf, label = label,
+           size = 7, fontface = "bold", vjust = 1.5, hjust = 0.5)
+}
+
+# Legend positioned bottom-right 
+legend_theme_bottom_right <- function() {
+  base <- theme(
+    legend.justification = c(1, 0),
+    legend.background    = element_rect(color = "black", fill = "white",
+                                        linewidth = 0.35),
+    legend.margin        = ggplot2::margin(4, 6, 4, 6),
+    legend.key.size      = unit(0.4, "cm"),
+    legend.text          = element_text(size = 9),
+    legend.title         = element_blank(),
+    legend.key           = element_rect(fill = "white", color = NA),
+    legend.key.width     = unit(0.4, "cm")
+  )
+  if (utils::packageVersion("ggplot2") >= "3.5.0") {
+    base + theme(legend.position = "inside",
+                 legend.position.inside = c(0.999, 0.001))
+  } else {
+    base + theme(legend.position = c(0.999, 0.001))
+  }
+}
+
+# Caption is built once so it can be printed even when suppressed in-plot
+cap_txt <- sprintf(
+  paste0("Each row is one treated village, sorted by total effect. Blue = indirect effect through irrigation (a_v x b), always drawn\n",
+         "from zero; grey = direct effect, of length |ADE|. Where the two act in the same direction they abut head-to-tail and their\n",
+         "lengths sum to the black dot (total effect); where they oppose, both run from zero in opposite directions and the dot falls\n",
+         "inside the longer bar. Dark band = 95%% delta-method CI on the indirect effect; horizontal line = 95%% CI on the total.\n",
+         "Dashed line = pooled ATT (%.4f). Between-village SD of the indirect effect: tau = %.4f (I^2 = %.0f%%)."),
+  ref_total, sqrt(tau2), 100 * I2)
+cat("\n", cap_txt, "\n\n", sep = "")
+
+p_village <- ggplot() +
+  # 1) direct effect
+  geom_rect(data = pd,
+            aes(xmin = pmin(grey_x0, grey_x1), xmax = pmax(grey_x0, grey_x1),
+                ymin = y - bar_h, ymax = y + bar_h, fill = "direct"),
+            colour = NA) +
+  # 2) indirect effect
+  geom_rect(data = pd,
+            aes(xmin = pmin(0, acme), xmax = pmax(0, acme),
+                ymin = y - bar_h, ymax = y + bar_h, fill = "indirect"),
+            colour = NA) +
+  # 3) CI on the indirect effect, darker band inset within the blue bar
+  geom_rect(data = pd,
+            aes(xmin = acme_lo, xmax = acme_hi,
+                ymin = y - ci_h, ymax = y + ci_h),
+            fill = acme_ci, alpha = 0.6) +
+  # 4) total effect
+  geom_linerange(data = pd,
+                 aes(y = y, xmin = total - z * se_tot, xmax = total + z * se_tot),
+                 colour = "black", linewidth = 0.3, alpha = 0.6) +
+  geom_point(data = pd, aes(x = total, y = y),
+             size = dot_size, colour = "black") +
+  geom_vline(xintercept = 0, colour = "black", linewidth = 0.4) +
+  geom_vline(xintercept = ref_total, colour = "grey20",
+             linetype = "dashed", linewidth = 0.4) +
+  annotate("text",
+           x = ref_total - 0.045 * x_span + x_offset, y = ate_lab_y * n_v,
+           label = sprintf(paste0("%s: ", ate_lab_fmt), ate_lab, ref_total),
+           hjust = 1, vjust = 0.5, size = ate_lab_size, colour = "grey20") +
+  annotate("curve",
+           x    = ref_total - 0.035 * x_span + x_offset, y    = ate_lab_y * n_v,
+           xend = ref_total + x_offset,         yend = (ate_lab_y - 0.07) * n_v,
+           curvature = 0.3, angle = 90,
+           arrow = arrow(length = unit(0.15, "cm"), type = "closed"),
+           linewidth = 0.3, colour = "grey20") +
+  panel_label("A") +
+  scale_fill_manual(values = c(indirect = acme_fill, direct = ade_fill),
+                    breaks = c("indirect", "direct"),
+                    labels = c(indirect = lab_ind, direct = lab_dir)) +
+  scale_y_continuous(breaks = NULL, labels = NULL,
+                     expand = expansion(mult = c(0.01, 0.05))) +
+  labs(
+    x = "Effect on Forest NDVI",
+    y = "Villages",
+    caption = if (show_caption) cap_txt else NULL) +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor   = element_blank(),
+    axis.ticks.y       = element_blank(),
+    plot.caption       = element_text(hjust = 0, size = 7, colour = "grey30")
+  ) +
+  legend_theme_bottom_right()
+
+p_village
+
+ggsave(here("figures", "village_acme.png"), p_village, width = 5, height = 5, dpi = 600)
+```
+
+```{r, irrigation-ACME}
+# Cap to the analysis event window so the mediation estimand is defined on the same post-conflict horizon as df_est 
+df_med <- df_ebal[event_time <= max(cfg$periods)]
+
+# Stage 1: effect of conflict on irrigation
+med_interact <- feols(
+  ndwi ~ i(event_time, treated, ref = -1) +
+         precip + temp + precip_lag1 |
+         pixel_id + year^cluster,
+  data = df_med, weights = ~ebal_weight, cluster = ~hex_id
+)
+
+# Stage 2: effect of conflict on NDVI, conditional on irrigation (direct effect)
+out_interact <- feols(
+  ndvi ~ i(event_time, treated, ref = -1) +
+         ndwi + precip + temp + precip_lag1 |
+         pixel_id + year^cluster,
+  data = df_med, weights = ~ebal_weight, cluster = ~hex_id
+)
+
+# Reduced form
+tot_interact <- feols(
+  ndvi ~ i(event_time, treated, ref = -1) +
+         precip + temp + precip_lag1 |
+         pixel_id + year^cluster,
+  data = df_med[fixest::obs(out_interact), ],
+  weights = ~ebal_weight, cluster = ~hex_id
+)
+```
+
+```{r, extract-coefficients}
+# 1) Shared objects
+V_med  <- vcov(med_interact)
+V_out  <- vcov(out_interact)
+V_tot  <- vcov(tot_interact)
+
+t_post <- 0:10
+w      <- rep(1 / length(t_post), length(t_post))
+
+# 2) Helpers
+es_names <- function(mod, times = t_post, var = "treated", fe = "event_time") {
+  nms  <- sprintf("%s::%s:%s", fe, times, var)
+  miss <- setdiff(nms, names(coef(mod)))
+  if (length(miss)) stop("Missing coefficients: ", paste(miss, collapse = ", "))
+  nms
+}
+
+# Weighted average of event-study coefficients with full-vcov variance
+avg_coefs <- function(mod, vcov_mat = vcov(mod), times = t_post, wt = w, ...) {
+  nms <- es_names(mod, times, ...)
+  est <- as.numeric(wt %*% coef(mod)[nms])
+  var <- as.numeric(wt %*% vcov_mat[nms, nms] %*% wt)
+  list(est = est, var = var, se = sqrt(var), nms = nms)
+}
+
+# 3) Path a: conflict's effect on irrigation (alpha)
+alpha <- avg_coefs(med_interact, V_med)
+
+# 4) Path b: irrigation's effect on forest NDVI (beta)
+beta_est <- unname(coef(out_interact)["ndwi"])
+beta_var <- V_out["ndwi", "ndwi"]
+beta_se  <- sqrt(beta_var)
+
+# 5) Direct and total effects
+ade <- avg_coefs(out_interact, V_out)   # delta_k: conflict effect | NDWI fixed
+te  <- avg_coefs(tot_interact, V_tot)   # total effect of conflict on NDVI
+
+# 6) ACME via delta method (Sobel)
+acme_est <- alpha$est * beta_est
+acme_var <- beta_est^2 * alpha$var + alpha$est^2 * beta_var
+acme_se  <- sqrt(acme_var)
+
+# Internal consistency: in a linear model on a common sample, TE = ADE + ACME
+decomp_gap <- (ade$est + acme_est) - te$est
+if (abs(decomp_gap) > 1e-6 * max(1, abs(te$est))) {
+  warning(sprintf(
+    "Difference and product decompositions disagree by %.3g; check that tot_interact and out_interact share an estimation sample.",
+    decomp_gap
+  ))
+}
+
+# 7) Mediated fraction
+med_frac <- function(num_est, num_se, den_est, den_se) {
+  est <- num_est / den_est
+  se  <- sqrt((num_se / den_est)^2 + (num_est * den_se / den_est^2)^2)
+  list(est = est, se = se)
+}
+
+mfrac <- med_frac(acme_est, acme_se, te$est, te$se)
+
+# 8) Bundle
+med <- list(
+  alpha = list(est = alpha$est, se = alpha$se),   # conflict -> NDWI
+  beta  = list(est = beta_est,  se = beta_se),    # NDWI -> NDVI
+  acme  = list(est = acme_est,  se = acme_se),    # indirect effect
+  ade   = list(est = ade$est,   se = ade$se),     # direct effect
+  te    = list(est = te$est,    se = te$se),      # total effect
+  mfrac = mfrac                                   # ACME / TE
+)
+```
+
+```{r, write-macros-mediation}
+# Write LaTeX macros 
+write_macros_mediation <- function(med,
+                                   path    = here("tables", "macros_mediation.tex"),
+                                   z       = 1.96,
+                                   na_stub = FALSE) {
+
+  # stem = list(key in `med`, decimal places, multiplier)
+  spec <- list(
+    Alpha   = list(key = "alpha", digits = 4, scale = 1),    # conflict -> NDWI
+    Beta    = list(key = "beta",  digits = 3, scale = 1),    # NDWI -> NDVI
+    ACME    = list(key = "acme",  digits = 4, scale = 1),    # indirect effect
+    ADEMed  = list(key = "ade",   digits = 4, scale = 1),    # direct effect
+    TEMed   = list(key = "te",    digits = 4, scale = 1),    # total effect
+    MedFrac = list(key = "mfrac", digits = 1, scale = 100)   # ACME / TE, in %
+  )
+
+  fmt <- function(x, d) formatC(x, format = "f", digits = d)
+
+  rows <- do.call(rbind, lapply(names(spec), function(stem) {
+    s   <- spec[[stem]]
+    est <- med[[s$key]]$est * s$scale
+    se  <- med[[s$key]]$se  * s$scale
+
+    # The bare stem carries the estimate for MedFrac; every other stem gets an explicit "Est" suffix.
+    est_name <- if (stem == "MedFrac") stem else paste0(stem, "Est")
+
+    data.frame(
+      name  = c(est_name, paste0(stem, c("SE", "CILo", "CIHi"))),
+      value = fmt(c(est, se, est - z * se, est + z * se), s$digits),
+      stringsAsFactors = FALSE
+    )
+  }))
+
+  if (isTRUE(na_stub)) rows$value <- "NA"
+
+  lines <- sprintf("\\newcommand{\\%s}{%s}", rows$name, rows$value)
+  writeLines(lines, path)
+  invisible(lines)
+}
+
+write_macros_mediation(med)
+```
+
+## 4.4 Shrine distance
+
+```{r, shrine-model}
+# 1) Prep: create shrine distance bins in df_ebal
+quantile(df_ebal$shrine, probs = c(.25, .5, .75, .9, .95), na.rm = TRUE)
+
+df_ebal <- df_ebal %>%
+  mutate(
+    # Binary near-shrine flag (mirrors leskhoz_present structure)
+    near_shrine          = as.integer(shrine <= 100),
+    treated_near_shrine  = treated * near_shrine
+  )
+
+# 2) Binary near-shrine interaction (closest to leskhoz spec)
+est_shrine_binary <- feols(
+  ndvi ~ i(event_time, treated,             ref = -1) +
+         i(event_time, treated_near_shrine, ref = -1) +
+         precip + temp + precip_lag1 |
+         pixel_id + year^cluster,
+  data    = df_ebal,
+  weights = ~ebal_weight,
+  cluster = ~hex_id
+)
+```
+
+```{r, plot-shrine}
+# 1) Extract coefficients from shrine model
+coefs_shrine <- extract_es_coefs(est_shrine_binary)
+
+# 2) Build series
+baseline_shrine <- build_series(coefs_shrine, est_shrine_binary,
+                                 patterns = ":treated$",
+                                 label    = "Not-near shrine")
+
+agg_shrine <- build_series(coefs_shrine, est_shrine_binary,
+                            patterns = c(":treated$", ":treated_near_shrine$"),
+                            label    = "Near shrine")
+
+data_shrine <- bind_rows(baseline_shrine, agg_shrine) %>%
+  mutate(group = factor(group, levels = c("Not-near shrine", "Near shrine")))
+
+# 3) Y range
+all_ci_shrine  <- bind_rows(baseline_shrine, agg_shrine)
+y_range_shrine <- range(c(all_ci_shrine$ci_lower, all_ci_shrine$ci_upper), na.rm = TRUE) +
+                  c(-0.005, 0.005)
+
+# 4) Colour map (purple for shrine)
+color_map_shrine <- c(
+  "Not-near shrine" = "black",
+  "Near shrine"     = "#7B2D8B"   # or any purple e.g. "#6A0DAD", "#9370DB"
+)
+
+# 5) Guide override (same structure as guides_b)
+guides_shrine <- guides(
+  color = guide_legend(override.aes = list(
+    alpha    = 1,
+    linetype = c(0, 1),
+    shape    = c(16, 18)
+  )),
+  fill = "none"
+)
+
+panel_label <- function(label) {
+  annotate("text", x = -5, y = Inf, label = label,
+           size = 7, fontface = "bold", vjust = 1.5, hjust = 0.5)
+}
+
+# 6) Plot
+plot_shrine <- ggplot(data_shrine, aes(x = event_time, y = estimate,
+                                        color = group, fill = group)) +
+  layer_baseline(filter(data_shrine, group == "Not-near shrine")) +
+  layer_agg(filter(data_shrine, group == "Near shrine"), shape = 18, size = 3.15) +
+  reference_lines +
+  panel_label("B") +                          # hardcoded; update if this figure's panel position changes
+  scale_x_continuous(breaks = seq(-5, 11, by = 5)) +
+  scale_color_manual(values = color_map_shrine) +
+  scale_fill_manual(values  = color_map_shrine) +
+  coord_cartesian(xlim = c(-5, 11), ylim = y_range_shrine) +
+  labs(x = "Years to Conflict", y = "Effect on Forest NDVI",
+       color = NULL, fill = NULL) +
+  guides_shrine +
+  es_theme() +
+  legend_theme()
+
+ggsave(here("figures", "shrine_panel.png"), plot_shrine, width = 5, height = 5, dpi = 600)
+```
+
+# 5 Post-hoc
+
+## 5.1 Empirical semivariance
+
+```{r, empirical-semivariance}
+# The variogram needs true pixel coordinates to be estimated. For replication, this pipeline falls back to a cached sidecar .rds object (binned lag summary plus fitted sill/coefficients) when they're absent
+
+# Studentised residuals
+vgm_path <- here("assets", "variogram_empirical.rds")
+
+# Bins are shown for the short and long run distance
+vgm_bounds <- c(seq(100, 3000, by = 100), seq(3500, 25000, by = 500))
+vgm_npix   <- 30000      # pixels per annual cross-section (variogram is O(n^2))
+vgm_seed   <- 20260731
+
+if (has_coords) {
+  est_vgm <- feols(
+    ndvi ~ i(event_time, treated, ref = -1) +
+           i(event_time, leskhoz_present, ref = -1) +
+           i(event_time, treated_leskhoz_good, ref = -1) +
+           precip + temp + precip_lag1 |
+           pixel_id + year,
+    data    = df_ebal,
+    weights = ~ebal_weight,
+    cluster = ~hex_id
+  )
+
+  used_rows <- obs(est_vgm) # integer vector of row indices from df_ebal
+
+  df_resid <- copy(df_ebal[used_rows])
+  df_resid[, resid := residuals(est_vgm)]
+  stopifnot(nrow(df_resid) == length(residuals(est_vgm)))
+
+  df_resid[, resid_sd := sd(resid), by = pixel_id]
+  if (median(df_resid$resid_sd, na.rm = TRUE) < 1e-8)
+    stop("Residual SD is at floating-point noise level -- the residual fed to ",
+         "variogram() has been collapsed within the pixel_id fixed effect.")
+  df_resid <- df_resid[is.finite(resid_sd) & resid_sd > 0]
+  df_resid[, z := resid / resid_sd]
+  vgm_sill <- mean(df_resid$z^2)
+
+  # One seeded pixel subsample
+  set.seed(vgm_seed)
+  pix_all  <- unique(df_resid$pixel_id)
+  pix_keep <- if (length(pix_all) > vgm_npix) sample(pix_all, vgm_npix) else pix_all
+  df_resid <- df_resid[pixel_id %in% pix_keep]
+
+  vgm_years <- lapply(sort(unique(df_resid$year)), function(yy) {
+    d <- unique(df_resid[year == yy, .(pixel_id, z, x, y)], by = "pixel_id")
+    d <- d[is.finite(z) & is.finite(x) & is.finite(y)]
+    if (nrow(d) < 500) return(NULL)
+    sp_y <- as(st_as_sf(d, coords = c("x", "y"), crs = 32642), "Spatial")
+    v <- variogram(z ~ 1, data = sp_y, boundaries = vgm_bounds)
+    as.data.table(v)[, .(np, dist, gamma)]
+  })
+
+  # Pool over years
+  vgm_emp <- rbindlist(Filter(Negate(is.null), vgm_years))[
+    , bin := findInterval(dist, c(0, vgm_bounds))][
+    , .(np    = sum(np),
+        dist  = weighted.mean(dist,  np),
+        gamma = weighted.mean(gamma, np)),
+      by = bin][order(bin)]
+  vgm_emp <- as.data.frame(vgm_emp)[, c("np", "dist", "gamma")]
+
+  vgm_peak_i <- which.max(vgm_emp$gamma)
+  vgm_climb  <- vgm_emp$gamma[vgm_peak_i] - min(vgm_emp$gamma[1:vgm_peak_i])
+  vgm_drop   <- vgm_emp$gamma[vgm_peak_i] - min(vgm_emp$gamma[vgm_peak_i:nrow(vgm_emp)])
+  if (vgm_peak_i < 0.5 * nrow(vgm_emp) && vgm_drop > 0.3 * vgm_climb)
+    warning("Variogram peaks at ", round(vgm_emp$dist[vgm_peak_i]/1000, 2),
+            " km and then falls back ", round(100 * vgm_drop / vgm_climb),
+            "% of its climb. That is the signature of demeaning inside a ",
+            "spatial partition -- check the fixed effects in est_vgm before ",
+            "reading a range off this figure.")
+
+  vgm_fit <- nls(gamma ~ n0 + c1 * (1 - exp(-dist / a1)) + c2 * (1 - exp(-dist / a2)),
+                 data = vgm_emp, weights = np,
+                 start = list(n0 = 0.45, c1 = 0.38, a1 = 300, c2 = 0.10, a2 = 9000))
+  vgm_fit_coef    <- coef(vgm_fit)
+  vgm_range_short <- 3 * vgm_fit_coef["a1"]   # dominant practical range, metres
+  vgm_range_long  <- 3 * vgm_fit_coef["a2"]   # secondary practical range, metres
+
+  saveRDS(list(vgm = vgm_emp, sill = vgm_sill, fit = vgm_fit_coef), vgm_path)
+
+} else if (file.exists(vgm_path)) {
+  vgm_sidecar <- readRDS(vgm_path)
+  if (!is.list(vgm_sidecar) || is.null(vgm_sidecar$vgm) ||
+      is.null(vgm_sidecar$sill) || is.null(vgm_sidecar$fit))
+    stop("Sidecar at ", vgm_path, " is in the old format (pre-studentisation ",
+         "fix) -- regenerate it from a run with coordinates (eval_gate = ",
+         "TRUE, access to the F: rasters) before using this figure.")
+  vgm_emp         <- vgm_sidecar$vgm
+  vgm_sill        <- vgm_sidecar$sill
+  vgm_fit_coef    <- vgm_sidecar$fit
+  vgm_range_short <- 3 * vgm_fit_coef["a1"]
+  vgm_range_long  <- 3 * vgm_fit_coef["a2"]
+  message("Semivariogram read from precomputed sidecar: ", vgm_path)
+
+} else {
+  vgm_emp <- NULL
+  warning("No coordinates in the panel and no sidecar at ", vgm_path,
+          " -- skipping the semivariogram figure.")
+}
+
+if (!is.null(vgm_emp)) {
+  nested_exp <- function(h, coefs) {
+    coefs["n0"] + coefs["c1"] * (1 - exp(-h / coefs["a1"])) +
+                  coefs["c2"] * (1 - exp(-h / coefs["a2"]))
+  }
+  vgm_curve <- data.frame(dist = seq(0, max(vgm_bounds), length.out = 500))
+  vgm_curve$gamma <- nested_exp(vgm_curve$dist, vgm_fit_coef)
+
+  vgm_panel <- function(xlim_km) {
+    ggplot(vgm_emp, aes(x = dist / 1000, y = gamma)) +
+      geom_point(aes(size = np / 1e6), alpha = 0.8) +
+      geom_line(data = vgm_curve, aes(x = dist / 1000, y = gamma),
+                color = "steelblue", linewidth = 0.8, inherit.aes = FALSE) +
+      geom_hline(yintercept = vgm_sill, linetype = "dashed", color = "gray40") +
+      scale_size_continuous(name = "Pairs (million)", range = c(1, 5)) +
+      coord_cartesian(xlim = xlim_km) +
+      labs(x = "Distance (km)", y = "Semivariance (studentised residual)") +
+      theme_minimal()
+  }
+
+  variogram_panel_a <- vgm_panel(c(0, 3)) +
+    labs(subtitle = "A. 0-3 km")
+  variogram_panel_b <- vgm_panel(c(0, 25)) +
+    labs(subtitle = "B. 0-25 km")
+
+  variogram_plot <- variogram_panel_a + variogram_panel_b +
+    plot_layout(guides = "collect")
+  ggsave(here("figures", "variogram_plot.png"), variogram_plot, width = 10, height = 5, dpi = 600)
+}
+```
+
+## 5.2 Matching robustness
+
+```{r, robustness-matching-fig}
+# 1) Construct raw (unmatched) dataset on the same pixel sample
+df_raw <- df_long[pixel_id %in% pixel_match$pixel_id]
+
+# 2) Fit the leskhoz interaction model for a given df and weight col
+fit_les_model <- function(df, weight_col = NULL) {
+  fml <- ndvi ~ i(event_time, treated, ref = -1) +
+                i(event_time, leskhoz_present, ref = -1) +
+                i(event_time, treated_leskhoz_good, ref = -1) +
+                precip + temp + precip_lag1 |
+                pixel_id + year^cluster
+  if (is.null(weight_col)) {
+    feols(fml, data = df, cluster = ~hex_id)
+  } else {
+    feols(fml, data = df,
+          weights = as.formula(paste0("~", weight_col)),
+          cluster = ~hex_id)
+  }
+}
+
+est_les_raw_m  <- fit_les_model(df_raw)
+est_les_ebal_m <- fit_les_model(df_ebal, "ebal_weight")
+est_les_psm_m  <- fit_les_model(df_psm,  "psm_weight")
+est_les_sdid_m <- fit_les_model(df_sdid, "sdid_omega")
+
+# 3) Build all three series (baseline / leskhoz / good-gov) for one model
+build_panel_c_data <- function(model) {
+  coefs    <- extract_es_coefs(model)
+  baseline <- build_series(coefs, model, ":treated$",
+                           label = "Private")
+  agg_les  <- build_series(coefs, model,
+                           c(":treated$", ":leskhoz_present$"),
+                           label = "Unmanaged commons")
+  agg_good <- build_series(coefs, model,
+                           c(":treated$", ":leskhoz_present$", ":treated_leskhoz_good$"),
+                           label = "Managed commons")
+  bind_rows(baseline, agg_les, agg_good) %>%
+    mutate(group = factor(group,
+                          levels = c("Private", "Unmanaged commons", "Managed commons")))
+}
+
+data_raw  <- build_panel_c_data(est_les_raw_m)
+data_ebal <- build_panel_c_data(est_les_ebal_m)
+data_psm  <- build_panel_c_data(est_les_psm_m)
+data_sdid <- build_panel_c_data(est_les_sdid_m)
+
+# 4) Shared y-axis range across all four panels
+all_ci_rob  <- bind_rows(data_raw, data_ebal, data_psm, data_sdid)
+y_range_rob <- range(c(all_ci_rob$ci_lower, all_ci_rob$ci_upper), na.rm = TRUE) +
+               c(-0.005, 0.005)
+
+# 5) Panel builder reusing existing helpers
+make_rob_panel <- function(data, method_label, panel_id) {
+  ggplot(data, aes(x = event_time, y = estimate, color = group, fill = group)) +
+    layer_baseline(filter(data, group == "Private")) +
+    layer_agg(filter(data, group == "Unmanaged commons"),
+              shape = 18, size = 3.15) +
+    layer_agg(filter(data, group == "Managed commons"),
+              shape = 15, size = 2.15) +
+    reference_lines +
+    panel_label(panel_id) +
+    es_scales(y_range_rob) +
+    guides_c +
+    labs(subtitle = method_label) +
+    es_theme() +
+    theme(
+      plot.subtitle      = element_text(size = 11, hjust = 0.5, color = "grey30"),
+      legend.position    = "none"
+    )
+}
+
+rob_a <- make_rob_panel(data_raw,  "No matching",       "a")
+rob_b <- make_rob_panel(data_ebal, "Entropy balancing", "b")
+rob_c <- make_rob_panel(data_psm,  "PSM",               "c")
+rob_d <- make_rob_panel(data_sdid, "SDID",              "d")
+
+# 6) Shared legend (extracted from a full panel, then added below)
+legend_panel <- make_rob_panel(data_ebal, "", "") +
+  guides_c +
+  theme(legend.position    = "bottom",
+        legend.background  = element_rect(color = "black", fill = "white", linewidth = 0.35),
+        legend.margin      = ggplot2::margin(4, 6, 4, 6),
+        legend.key.size    = unit(0.4, "cm"),
+        legend.text        = element_text(size = 9),
+        legend.title       = element_text(size = 0),
+        legend.key         = element_rect(fill = "white", color = NA))
+
+shared_legend <- cowplot::get_legend(legend_panel)
+
+# 7) Combine and save
+top_row <- plot_grid(rob_a, rob_b, rob_c, rob_d, nrow = 1, align = "hv")
+
+fig_robustness <- plot_grid(
+  top_row, shared_legend,
+  ncol   = 1,
+  rel_heights = c(1, 0.08)
+)
+
+ggsave(here("figures", "leskhoz_panel_robustness.png"),
+       fig_robustness,
+       width = 20, height = 5.5, dpi = 600)
+```
+
+```{r, balance-table-ebal}
+# 1) Extract SMDs and variance ratios from cobalt
+bt <- bal.tab(
+  ebal,
+  un         = TRUE,
+  stats      = c("mean.diffs", "variance.ratios"),
+  thresholds = c(m = 0.1, v = 2)
+)
+
+bal_stats <- bt$Balance %>%
+  tibble::rownames_to_column("covariate") %>%
+  dplyr::select(covariate, smd_un = Diff.Un, vr_un = V.Ratio.Un,
+                            smd_adj = Diff.Adj, vr_adj = V.Ratio.Adj)
+
+# 2) Compute group means manually
+covs <- c("avg_ndvi_pre", "sd_ndvi_pre", "trend_pre")
+
+w      <- ebal$weights
+trt    <- pixel_match$treated == 1
+ctrl   <- pixel_match$treated == 0
+
+means_df <- purrr::map_dfr(covs, function(v) {
+  x <- pixel_match[[v]]
+  tibble::tibble(
+    covariate    = v,
+    mean_trt_un  = mean(x[trt]),
+    mean_ctrl_un = mean(x[ctrl]),
+    mean_trt_adj = mean(x[trt]),                          # ATT: treated unchanged
+    mean_ctrl_adj = sum(x[ctrl] * w[ctrl]) / sum(w[ctrl]) # weighted control mean
+  )
+})
+
+# 3) Join means with SMD/VR stats
+bal_df <- dplyr::left_join(means_df, bal_stats, by = "covariate") %>%
+  dplyr::select(covariate,
+                mean_ctrl_un, mean_trt_un,  smd_un,  vr_un,
+                mean_ctrl_adj, mean_trt_adj, smd_adj, vr_adj)
+
+# 4) Sample sizes and ESS
+n_trt    <- sum(trt)
+n_ctrl   <- sum(ctrl)
+ess_ctrl <- round(ESS(w[ctrl]))
+
+# 5) Clean covariate labels
+covariate_labels <- c(
+  avg_ndvi_pre = "Mean NDVI (pre-conflict)",
+  sd_ndvi_pre  = "SD NDVI (pre-conflict)",
+  trend_pre    = "NDVI trend (pre-conflict)"
+)
+
+bal_df <- bal_df %>%
+  mutate(covariate = dplyr::recode(covariate, !!!covariate_labels))
+
+# 6) Format numeric columns
+fmt <- function(x, d = 3) sprintf(paste0("%.", d, "f"), x)
+
+bal_fmt <- bal_df %>%
+  mutate(
+    across(c(mean_ctrl_un, mean_trt_un, mean_ctrl_adj, mean_trt_adj), ~ fmt(.x, 3)),
+    across(c(smd_un, smd_adj), ~ fmt(.x, 3)),
+    across(c(vr_un,  vr_adj),  ~ fmt(.x, 2))
+  )
+
+# 7) Generate the table
+latex_table <- bal_fmt %>%
+  kbl(
+    format      = "latex",
+    booktabs    = TRUE,
+    table.envir = "center",
+    escape      = FALSE,
+    align       = c("l", rep("c", 8)),
+    col.names   = c(
+      "Covariate",
+      "$\\bar{X}_{\\text{ctrl}}$", "$\\bar{X}_{\\text{trt}}$", "SMD", "VR",
+      "$\\bar{X}_{\\text{ctrl}}$", "$\\bar{X}_{\\text{trt}}$", "SMD", "VR"
+    )
+  ) %>%
+  add_header_above(c(
+    " "                           = 1,
+    "Unweighted"                  = 4,
+    "Weighted (entropy balanced)" = 4
+  )) %>%
+  kable_styling(latex_options = c("scale_down")) %>%
+  row_spec(0, bold = TRUE) %>%
+  column_spec(5, border_right = TRUE) %>%
+    footnote(
+      general = paste0(
+        "\\\\textit{Note:} To test that treated and control groups are similar, we calculate ",
+        "the standardised mean difference (SMD), which measures differences between ",
+        "group means (absolute SMDs of $\\\\approx 0.2$, $\\\\approx 0.5$ and $\\\\approx 0.8$ ",
+        "conventionally represent small, medium and large differences, respectively, ",
+        "following \\\\cite{cohen1992power}), and the variance ratio (VR), which ",
+        "measures how similar the pixel-level variances are between the two groups ",
+        "(1 is identical variances). As reference, 'Ctrl' is control, and 'trt' is ",
+        "treated. The entropy balancing weights satisfy moment conditions ",
+        "for the control group, so post-weighting SMDs are zero by construction. ",
+        "The VR of 1 confirms second-moment balance. Treated means are identical ",
+        "pre- and post-weighting because the estimand is the average treatment effect on the treated (ATT)."
+      ),
+      general_title  = "",
+      threeparttable = TRUE,
+      escape         = FALSE
+    )
+
+# Convert to character string
+latex_table <- as.character(latex_table)
+
+# 2) Strip out the forced table float environment from kableExtra
+latex_table <- gsub("\\\\begin\\{table\\}\n?", "", latex_table)
+latex_table <- gsub("\\\\end\\{table\\}\n?", "", latex_table)
+
+# Remove the redundant \centering kableExtra puts before \begin{center}
+latex_table <- gsub("\\\\centering\\\\begin\\{center\\}", "\\\\begin\\{center\\}", latex_table)
+
+# 3) Caption formatting for rendering in latex
+caption_tex <- paste0(
+  "\\centering\n",
+  "\\captionsetup{labelfont=bf, labelsep=newline, justification=raggedright, singlelinecheck=false}\n",
+  "\\captionof{table}{\\label{tab:balance}Covariate balance before and after entropy balancing.}\n",
+  "\\centering\n"
+)
+
+# 4) Inject the custom caption directly after \begin{center}
+latex_table <- sub("\\begin{center}", paste0("\\begin{center}\n", caption_tex), latex_table, fixed = TRUE)
+
+# 5) Write the formatted LaTeX string
+writeLines(latex_table, here("tables/balance_ebal.tex"))
+```
+
+## 5.3 NDVI-FFC (fractional forest cover) relationship
+
+```{r, FFC-recover}
+# 1) Collapse to pixel-level pre-conflict means
+pre_px <- df_ebal[post == 0 & !is.na(ndvi),
+                  .(mean_ndvi = mean(ndvi),
+                    n_obs     = .N,
+                    FFC       = FFC[1L]),
+                  by = pixel_id]
+
+pre_forest <- pre_px[FFC > 0 & mean_ndvi > 0]
+
+# Step 2: Fit OLS models to derive empirical error variance ratio
+fit_fwd <- lm(FFC       ~ mean_ndvi, data = pre_forest, weights = n_obs)
+fit_inv <- lm(mean_ndvi ~ FFC,       data = pre_forest, weights = n_obs)
+
+vr_empirical <- sigma(fit_fwd)^2 / sigma(fit_inv)^2
+
+# Step 3: Deming (orthogonal) regression
+set.seed(123)
+fit_deming <- Deming(pre_forest$mean_ndvi, pre_forest$FFC,
+                     vr = vr_empirical, boot = TRUE)
+
+beta_deming    <- fit_deming["Slope", "Estimate"]
+beta_deming_lo <- fit_deming["Slope", "2.5%"]
+beta_deming_hi <- fit_deming["Slope", "97.5%"]
+se_beta <- (beta_deming_hi - beta_deming_lo) / (2 * 1.96)
+
+cat(sprintf("Deming slope: %.4f [%.4f, %.4f]\n",
+            beta_deming, beta_deming_lo, beta_deming_hi))
+
+# Step 4: Recover conflict effects in FFC units
+conflict_ndvi <- eff_base$conflict$est   # from macros.tex
+leskhoz_ndvi  <- eff$agg_les$est
+
+# CI bounds flip sign because NDVI deltas are negative
+for (effect in list(list("Conflict", conflict_ndvi),
+                    list("Leskhoz",  leskhoz_ndvi))) {
+  label <- effect[[1]]; delta <- effect[[2]]
+  cat(sprintf("%s ΔFFC: %.4f (%.2f%%)  [%.2f%%, %.2f%%]\n",
+              label,
+              delta * beta_deming,    delta * beta_deming    * 100,
+              delta * beta_deming_hi * 100,   # flip lo/hi
+              delta * beta_deming_lo * 100))
+}
+
+write_macros_ffc <- function(file = here("tables", "macros.tex"), append = TRUE, d_est = 3) {
+  f  <- function(x) sprintf(paste0("%.", d_est, "f"), x)
+  fp <- function(x) sprintf(paste0("%.", d_est - 1, "f"), x)   # for the ×100 pct values
+
+  macros <- c(
+    sprintf("\\newcommand{\\DemingSlope}{%s}",    f(beta_deming)),
+    sprintf("\\newcommand{\\DemingSlopeLo}{%s}",  f(beta_deming_lo)),
+    sprintf("\\newcommand{\\DemingSlopeHi}{%s}",  f(beta_deming_hi)),
+    sprintf("\\newcommand{\\DemingSlopeCI}{%s}",  f(se_beta)),
+    sprintf("\\newcommand{\\ConflictFFC}{%s}",    f(conflict_ndvi * beta_deming)),
+    sprintf("\\newcommand{\\ConflictFFCLo}{%s}",  fp(conflict_ndvi * beta_deming_hi * 100)),
+    sprintf("\\newcommand{\\ConflictFFCHi}{%s}",  fp(conflict_ndvi * beta_deming_lo * 100)),
+    sprintf("\\newcommand{\\LeskhozFFC}{%s}",     f(leskhoz_ndvi  * beta_deming)),
+    sprintf("\\newcommand{\\LeskhozFFCLo}{%s}",   fp(leskhoz_ndvi  * beta_deming_hi * 100)),
+    sprintf("\\newcommand{\\LeskhozFFCHi}{%s}",   fp(leskhoz_ndvi  * beta_deming_lo * 100))
+  )
+  ffc_names <- c("DemingSlope", "DemingSlopeLo", "DemingSlopeHi", "DemingSlopeCI",
+                 "ConflictFFC", "ConflictFFCLo", "ConflictFFCHi",
+                 "LeskhozFFC", "LeskhozFFCLo", "LeskhozFFCHi")
+  if (append && file.exists(file)) {
+    prior    <- readLines(file)
+    drop_pat <- paste0("\\\\newcommand\\{\\\\(", paste(ffc_names, collapse = "|"), ")\\}")
+    writeLines(prior[!grepl(drop_pat, prior)], file)
+  }
+  write(macros, file = file, append = append)
+  invisible(macros)
+}
+
+write_macros_ffc()
+```
+
+## 5.4 McCrary test for GBAO leskhoz
+
+```{r, RD-covariates}
+# 1) Collapse to cross-sectional covariates
+make_collapse_covar <- function(df, dist_var, covar_var) {
+  df %>%
+    group_by(pixel_id, dist_km = {{ dist_var }} / 1000, treated) %>%
+    summarise(
+      covar_val   = first({{ covar_var }}),      # Use first() for time-invariant vars
+      ebal_weight = first(ebal_weight),
+      hex_id      = first(hex_id),
+      .groups     = "drop"
+    ) %>%
+    filter(treated == 1, !is.na(dist_km))
+}
+
+# 2) Run RD (RKD optional) for covariates
+run_rd_covar <- function(df, rd_args, rkd_args = NULL, label = "",
+                         weights_col = "ebal_weight", cluster_col = "hex_id") {
+  w <- if (!is.null(weights_col) && weights_col %in% names(df)) df[[weights_col]] else NULL
+  cl <- if (!is.null(cluster_col) && cluster_col %in% names(df)) df[[cluster_col]] else NULL
+
+  # Uses covar_val as the outcome, unlike run_rd()'s delta_ndvi
+  rd <- do.call(rdrobust,
+    c(list(y = df$covar_val, x = df$dist_km, weights = w, cluster = cl), rd_args))
+  
+  rkd <- if (!is.null(rkd_args)) {
+    do.call(rdrobust, c(list(y = df$covar_val, x = df$dist_km, weights = w, cluster = cl), rkd_args))
+  } else NULL
+
+  cat(sprintf(
+    "\n── %s ──────────────────────────────────────\n
+RD estimate:        %.4f (SE: %.4f)\n",
+    label,
+    rd$coef[1], rd$se[1]
+  ))
+
+  list(rd = rd, rkd = rkd)
+}
+
+# 3) Prepare data for the primary boundary
+# Uses the main 'Abandoned Leskhoz' boundary from the primary RD plot (4.2)
+df_ebal_dist <- df_ebal %>%
+  mutate(leskhoz_bad_dist = if_else(leskhoz_present == 1 & leskhoz_good == 0,
+                                    leskhoz_dist, -leskhoz_dist))
+
+df_covar_ffc <- make_collapse_covar(df_ebal_dist, leskhoz_bad_dist, FFC)
+df_covar_ws  <- make_collapse_covar(df_ebal_dist, leskhoz_bad_dist, watershed_size)
+
+# Matches the bandwidth/kernel settings used in the primary RD (4.2)
+rd_args_covar <- list(c = 0, p = 0, q = 1, h = c(0.438, 0.438),
+                      deriv = 0, kernel = "uniform")
+
+res_ffc <- run_rd_covar(df_covar_ffc, rd_args_covar, label = "Covariate Continuity: FFC")
+summary(res_ffc$rd)
+
+res_ws <- run_rd_covar(df_covar_ws, rd_args_covar, label = "Covariate Continuity: Watershed Size")
+summary(res_ws$rd)
+```
+
+```{r, plot-RD-FFC}
+# RD plots on FFC, using 30 m fixed-width bins
+
+# 1) Bin fitter
+fit_bin <- function(d, min_n = 2, min_G = 3) {
+
+  d <- filter(d, is.finite(FFC), is.finite(ebal_weight), ebal_weight > 0)
+  G <- n_distinct(d$hex_id)
+
+  bare <- function() tibble(
+    mean_ffc = if (nrow(d)) weighted.mean(d$FFC, d$ebal_weight) else NA_real_,
+    se_ffc   = NA_real_,
+    ci_lo    = NA_real_,
+    ci_hi    = NA_real_,
+    dof      = NA_real_,
+    n        = nrow(d),
+    G        = G
+  )
+
+  if (nrow(d) < min_n || G < min_G) return(bare())
+
+  m <- try(lm_robust(FFC ~ 1, data = d, clusters = hex_id,
+                     weights = ebal_weight, se_type = "CR2"), silent = TRUE)
+  if (inherits(m, "try-error")) return(bare())
+
+  tibble(
+    mean_ffc = m$coefficients[[1]],
+    se_ffc   = m$std.error[[1]],
+    ci_lo    = m$coefficients[[1]] - 1.96 * m$std.error[[1]],
+    ci_hi    = m$coefficients[[1]] + 1.96 * m$std.error[[1]],
+    dof      = m$df[[1]],
+    n        = nrow(d),
+    G        = G
+  )
+}
+
+# 2) make_plot_data
+make_plot_data <- function(df, dist_km_range = c(-2.5, 1.0), bin_width = 0.030,
+                           min_n = 2, min_G = 2) {
+  breaks <- seq(dist_km_range[1], dist_km_range[2], by = bin_width)
+
+  df %>%
+    mutate(bin = cut(dist_km, breaks = breaks)) %>%
+    filter(!is.na(bin)) %>%
+    nest(data = -bin) %>%
+    mutate(
+      mean_dist = map_dbl(data, ~ mean(.x$dist_km, na.rm = TRUE)),
+      fit       = map(data, ~ fit_bin(.x, min_n = min_n, min_G = min_G))
+    ) %>%
+    unnest(fit) %>%
+    mutate(supported = is.finite(ci_lo) & is.finite(ci_hi)) %>%
+    select(bin, mean_dist, mean_ffc, se_ffc, ci_lo, ci_hi, dof, n, G, supported) %>%
+    arrange(mean_dist)
+}
+
+# 3) plot_rd
+plot_rd <- function(plot_data,
+                    treated_label,
+                    accent_color,
+                    label_color    = accent_color,
+                    panel_label    = NULL,
+                    x_label        = "Distance to boundary (km)",
+                    ylim           = c(-0.2, 0.2), # default may need adjusting for FFC's scale
+                    xlim           = c(-1.5, 0.5),
+                    smooth_right   = "loess",
+                    label_y_offset = 0.1) {
+
+  y_max <- max(plot_data$mean_ffc, na.rm = TRUE)
+
+  p <- ggplot(plot_data, aes(x = mean_dist, y = mean_ffc)) +
+
+    annotate("rect", xmin = 0, xmax = Inf, ymin = -Inf, ymax = Inf,
+             fill = accent_color, alpha = 0.05) +
+    geom_vline(xintercept = 0, linetype = "solid", color = accent_color) +
+
+    annotate("text", x = 0, y = y_max - label_y_offset,
+             label = treated_label, hjust = -0.1, vjust = 1.5, color = label_color) +
+    annotate("text", x = 0, y = y_max - label_y_offset,
+             label = "Control", hjust = 1.3, vjust = 1.5, color = "black") +
+
+    geom_errorbar(data = ~ filter(.x, supported),
+                  aes(ymin = ci_lo, ymax = ci_hi),
+                  color = "black", width = 0.02, linewidth = 0.4) +
+
+    geom_point(aes(shape = supported),
+               color = "black", fill = "white", size = 1.5, stroke = 0.5) +
+    scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 21),
+                       breaks = c(TRUE, FALSE), guide = "none") +
+
+    geom_smooth(data = ~ filter(.x, mean_dist < 0),
+                method = "loess", formula = y ~ x,
+                se = FALSE, color = "blue", linewidth = 1) +
+    geom_smooth(data = ~ filter(.x, mean_dist >= 0),
+                method = smooth_right, formula = y ~ x,
+                se = FALSE, color = "blue", linewidth = 1) +
+
+    coord_cartesian(xlim = xlim, ylim = ylim) +
+    labs(x = x_label, y = "Fractional Forest Cover (FFC)") +
+    theme_minimal() +
+    theme(
+      panel.border       = element_rect(color = "black", fill = NA, linewidth = 1),
+      axis.text.y        = element_text(size = 12, color = "black", angle = 90, hjust = 0.5),
+      axis.text.x        = element_text(size = 11, color = "black"),
+      panel.grid.major.x = element_line(linetype = "dotted", color = "gray70"),
+      panel.grid.minor.x = element_blank(),
+      panel.grid.major.y = element_line(linetype = "dotted", color = "gray70"),
+      panel.grid.minor.y = element_blank(),
+      legend.position    = "none",
+      plot.margin        = margin(t = 0, r = 5.5, b = 5.5, l = 5.5)
+    )
+
+  if (!is.null(panel_label)) {
+    p <- p + annotate("text", x = -Inf, y = Inf, label = panel_label,
+                      size = 7, fontface = "bold", vjust = 1.5, hjust = -0.5)
+  }
+  p
+}
+
+# 4) Count strip
+plot_count_strip <- function(plot_data,
+                             xlim         = c(-1.5, 0.5),
+                             bin_width    = 0.03,
+                             bar_fill     = "grey45",
+                             accent_color = NA) {
+
+  ggplot(plot_data, aes(x = mean_dist, y = n)) +
+    {if (!is.na(accent_color))
+      annotate("rect", xmin = 0, xmax = Inf, ymin = -Inf, ymax = Inf,
+               fill = accent_color, alpha = 0.05)} +
+    geom_col(width = bin_width, fill = bar_fill) +
+    geom_vline(xintercept = 0,
+               colour = ifelse(is.na(accent_color), "grey40", accent_color),
+               linewidth = 0.4) +
+    scale_y_continuous(trans  = "log10",
+                       breaks = c(1, 10, 100, 1000),
+                       labels = c("1", "10", "100", "1k"),
+                       expand = expansion(mult = c(0, 0.05))) +
+    coord_cartesian(xlim = xlim) +
+    labs(y = "Pixels") +
+    theme_minimal() +
+    theme(
+      axis.title.x       = element_blank(),
+      axis.text.x        = element_blank(),
+      axis.ticks.x       = element_blank(),
+      axis.title.y       = element_text(size = 8, colour = "grey25"),
+      axis.text.y        = element_text(size = 7, colour = "grey25"),
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor   = element_blank(),
+      panel.grid.major.y = element_line(linetype = "dotted", colour = "gray80"),
+      panel.border       = element_blank(),
+      plot.margin        = margin(t = 2, r = 5.5, b = 1, l = 5.5)
+    )
+}
+
+# 5) Stack
+attach_strip <- function(main, strip, strip_height = 1, main_height = 6) {
+  strip / main + plot_layout(heights = c(strip_height, main_height))
+}
+
+# 6) Build
+xlim <- c(-1.5, 0.5)
+
+pd1 <- make_plot_data(df_collapse)
+pd2 <- make_plot_data(df_collapse2)
+
+print(pd1 %>% filter(mean_dist >= 0) %>%
+        select(mean_dist, n, G, dof, se_ffc, ci_lo, ci_hi, supported), n = Inf)
+print(pd2 %>% filter(mean_dist >= 0) %>%
+        select(mean_dist, n, G, dof, se_ffc, ci_lo, ci_hi, supported), n = Inf)
+cat(sprintf("Hollow (undefined SE): A = %d of %d, B = %d of %d\n",
+            sum(!pd1$supported), nrow(pd1), sum(!pd2$supported), nrow(pd2)))
+
+# ylim derived dynamically from the FFC bin estimates
+ci_bounds <- c(pd1$ci_lo, pd1$ci_hi, pd2$ci_lo, pd2$ci_hi)
+pt_range  <- range(c(pd1$mean_ffc, pd2$mean_ffc), na.rm = TRUE)
+ylim <- range(c(pd1$ci_lo, pd1$ci_hi, pd1$mean_ffc,
+                pd2$ci_lo, pd2$ci_hi, pd2$mean_ffc), na.rm = TRUE) + c(-0.01, 0.01)
+ylim <- as.numeric(ylim)
+
+rd1_main <- plot_rd(pd1,
+  treated_label  = "Treated (leskhoz)",
+  accent_color   = "red",
+  label_color    = "darkred",
+  panel_label    = "A",
+  x_label        = "Distance to leskhoz boundary (km)",
+  xlim = xlim, ylim = ylim,
+  smooth_right   = "loess",
+  label_y_offset = -0.1)
+
+rd2_main <- plot_rd(pd2,
+  treated_label  = "Treated (managed)",
+  accent_color   = "#feb24c",
+  label_color    = "#cc7f12",
+  panel_label    = "B",
+  x_label        = "Distance to managed leskhoz boundary (km)",
+  xlim = xlim, ylim = ylim,
+  smooth_right   = "lm",
+  label_y_offset = 0.1)
+
+rd1_plot <- attach_strip(rd1_main, plot_count_strip(pd1, xlim = xlim, accent_color = "red"))
+rd2_plot <- attach_strip(rd2_main, plot_count_strip(pd2, xlim = xlim, accent_color = "#feb24c"))
+
+# 7) Save
+fig_dir <- here("figures")
+walk2(list(rd1_plot, rd2_plot),
+      file.path(fig_dir, c("leskhoz_RD_FFC.png", "goodgov_RD_FFC.png")),
+      \(p, f) ggsave(f, p, width = 7.5, height = 4.05, dpi = 600))
+```
+
+
+## 5.5 Barren NDVI placebo test
+
+```{r, barren-NDVI}
+run_if({
+# 1) Load in barren-NDVI raster
+barren_folder_path <- file.path(wd_1, 'assets', 'analysis', 'landsat-VI', 'barren-NDVI')
+barren_raster_files <- list.files(barren_folder_path, pattern = "\\.tif$", full.names = TRUE)
+barren_raster_years <- sub("^(\\d{4}).*$", "\\1", basename(barren_raster_files))
+barren_raster_images <- terra::rast(barren_raster_files)
+names(barren_raster_images) <- paste0("ndvi_", barren_raster_years)
+
+# Count non-NA NDVI observations per pixel across years
+barren_count_rast <- app(barren_raster_images, fun = function(x) sum(!is.na(x)))
+names(barren_count_rast) <- "barren_count"
+})
+```
+
+```{r, barren-stack}
+run_if({
+# Stack all variables as rasters
+barren_stack <- c(barren_raster_images,
+           barren_count_rast,
+           state_rast,
+           village_rast, 
+           cluster_rast,
+           leskhoz_rast,
+           goodgov_rast, 
+           tenure_line_dist,
+           forest_30m,
+           hexgrid_rast
+)
+
+barren_stack_cropped <- terra::crop(barren_stack, AOI)
+barren_stack_masked <- mask(barren_stack_cropped, AOI)
+
+barren_stack_df <- as.data.frame(barren_stack_masked, xy = TRUE, na.rm = FALSE)
+barren_stack_df$pixel_id <- seq_len(nrow(barren_stack_df))
+
+barren_stack_df <- barren_stack_df %>%
+  filter(barren_count > 5)
+})
+```
+
+```{r, barren-df}
+run_if({
+# Pivot the barren NDVI to long format
+barren_df_long <- barren_stack_df %>%
+  pivot_longer(
+    cols = matches("^(ndvi)_\\d{4}$"),
+    names_to    = c(".value", "year"),
+    names_pattern = "(.*)_(\\d{4})"
+  ) %>%
+  mutate(
+    year            = as.integer(year),
+    leskhoz_present = ifelse(is.na(leskhoz_present), 0, leskhoz_present),
+    good_gov        = ifelse(is.na(good_gov), 0, good_gov)
+  )
+
+# Ensure that no leskhozes fall in Afghanistan, there may be overlap at the river border due to coarse leskhoz demarcation
+barren_df_long <- barren_df_long %>%
+  mutate(leskhoz_present = ifelse(country == "Afghanistan", 0, leskhoz_present))
+
+# Convert year to numeric
+barren_df_long$year <- as.numeric(barren_df_long$year)
+
+# Create an event time variable (years relative to 1992)
+treatment_year <- 1992
+barren_df_long <- barren_df_long %>%
+  mutate(
+    post = ifelse(year >= treatment_year, 1, 0),
+    treated = ifelse(country == "Tajikistan", 1, 0),
+    event_time = year - treatment_year)
+
+# Create mutually exclusive treatment group indicators
+barren_df_long <- barren_df_long %>%
+  mutate(
+    # Create indicator for well-managed leskhozes (good_gov implies leskhoz_present)
+    leskhoz_good = ifelse(good_gov == 1, 1, 0),
+    # Create indicator for poorly-managed leskhozes
+    leskhoz_bad = ifelse(leskhoz_present == 1 & (is.na(good_gov) | good_gov == 0), 1, 0),
+    # Create indicator for no leskhoz
+    no_leskhoz = ifelse(leskhoz_present == 0, 1, 0),
+    
+    # Create treatment interactions (mutually exclusive groups)
+    treated_no_leskhoz = treated * no_leskhoz,
+    treated_leskhoz_bad = treated * leskhoz_bad,
+    treated_leskhoz_good = treated * leskhoz_good
+  )
+})
+```
+
+```{r, barren-DiD}
+run_if({
+# 1) Randomly sample pixels
+set.seed(42)
+barren_df_sample <- barren_df_long %>%
+  dplyr::group_by(village_id, treated) %>%
+  dplyr::slice_sample(n = 1000) %>%
+  dplyr::ungroup() %>%
+  data.table::as.data.table()
+
+# 2) Barren NDVI event study
+est_barren <- feols(
+  ndvi ~ i(event_time, treated, ref = -1) |
+         pixel_id + year^cluster,
+  data    = barren_df_sample,
+  cluster = ~hex_id
+)
+})
+```
+
+```{r, barren-DiD-plot}
+run_if({
+# Extract and build series from est_barren
+coefs_barren    <- extract_es_coefs(est_barren)
+
+baseline_barren <- build_series(coefs_barren, est_barren,
+                                 ":treated$",
+                                 label = "Private")
+
+baseline <- build_series(coefs, est_les_ebal, ":treated$",
+                          label = "Private")
+
+# Separate y-ranges so each panel uses its own scale
+y_range_barren <- range(
+  c(baseline_barren$ci_lower, baseline_barren$ci_upper), na.rm = TRUE
+) + c(-0.005, 0.005)
+
+plot_barren <- ggplot(baseline_barren,
+                        aes(x = event_time, y = estimate,
+                            color = group, fill = group)) +
+  layer_baseline(baseline_barren) +
+  reference_lines +
+  es_scales(y_range_barren) +
+  labs(y = "Effect on Barren NDVI") +
+  es_theme() +
+  theme(legend.position = "none")
+
+ggsave(here("figures", "leskhoz_barren_placebo_fig1.png"), plot_barren, width = 5, height = 5, dpi = 600)
+})
+```
+
+## 5.6 MSAVI forest robustness test
+
+```{r, MSAVI-DiD}
+# Main event study
+est_msavi <- feols(
+  msavi ~ i(event_time, treated, ref = -1)|
+          pixel_id + year^cluster,
+  data    = df_ebal,
+  cluster = ~hex_id
+)
+
+# Leskhoz interaction event study
+est_les_msavi <- feols(
+  msavi ~ i(event_time, treated, ref = -1) +
+          i(event_time, leskhoz_present, ref = -1) +
+          i(event_time, treated_leskhoz_good, ref = -1) |
+          pixel_id + year^cluster,
+  data    = df_ebal,
+  cluster = ~hex_id
+)
+```
+
+```{r, plot-MSAVI}
+# 1) Build series from est_les_msavi
+coefs_msavi <- extract_es_coefs(est_les_msavi)
+
+baseline <- build_series(coefs_msavi, est_les_msavi, ":treated$",
+                         label = "Private")
+agg_les  <- build_series(coefs_msavi, est_les_msavi, c(":treated$", ":leskhoz_present$"),
+                         label = "Unmanaged commons")
+agg_good <- build_series(coefs_msavi, est_les_msavi,
+                         c(":treated$", ":leskhoz_present$", ":treated_leskhoz_good$"),
+                         label = "Managed commons")
+
+# Combine for Plot C
+data_c <- bind_rows(baseline, agg_les, agg_good) %>%
+  mutate(group = factor(group, levels = c("Private",
+                                          "Unmanaged commons",
+                                          "Managed commons")))
+
+# 2) Y-range and aesthetics, calculated specifically for this MSAVI model
+y_range_c <- range(c(data_c$ci_lower, data_c$ci_upper), na.rm = TRUE) + c(-0.005, 0.005)
+
+color_map <- c(
+  "Private"            = "black",
+  "Unmanaged commons"   = "#DF536B",
+  "Managed commons" = "#feb24c"
+)
+
+# 3) Plot specific scales and guides
+reference_lines <- list(
+  geom_hline(yintercept = 0, linetype = "solid",  color = "black"),
+  geom_vline(xintercept = -1, linetype = "dashed", color = "black")
+)
+
+# Y-axis label matches the MSAVI outcome
+es_scales_c <- function(y_range) list(
+  scale_x_continuous(breaks = seq(-5, 11, by = 5)),
+  scale_color_manual(values = color_map),
+  scale_fill_manual(values  = color_map),
+  coord_cartesian(xlim = c(-5, 11), ylim = y_range),
+  labs(x = "Years to Conflict", y = "Effect on MSAVI", 
+       color = NULL, fill = NULL)
+)
+
+guides_c <- guides(
+  color = guide_legend(override.aes = list(
+    alpha    = 1,
+    linetype = c(0, 1, 1),
+    shape    = c(16, 18, 15)
+  )),
+  fill = "none"
+)
+
+# 4) Build Panel C
+plot_c_msavi <- ggplot(data_c, aes(x = event_time, y = estimate,
+                                   color = group, fill = group)) +
+  # Baseline point-ranges
+  layer_baseline(filter(data_c, group == "Private")) +
+  # Aggregated ribbons & lines
+  layer_agg(filter(data_c, group == "Unmanaged commons"),         shape = 18, size = 3.15) +
+  layer_agg(filter(data_c, group == "Managed commons"), shape = 15, size = 2.15) +
+  
+  # Theme, references, and scales
+  reference_lines +
+  es_scales_c(y_range_c) +
+  guides_c +
+  es_theme() +
+  legend_theme()
+
+# 5) Save
+ggsave(here::here("figures", "leskhoz_msavi_panel_c.png"), 
+       plot_c_msavi, width = 5, height = 5, dpi = 600)
+```
+
+
+## 5.7 Sughd forest control
+
+```{r, sughd-NDVI}
+run_if({
+# 1) Load Sughd NDVI
+ndvi_sughd_folder <- file.path(wd_1, 'assets', "analysis", "landsat-VI", 'forest-NDVI-sughd')
+ndvi_sughd_files  <- list.files(ndvi_sughd_folder, pattern = "\\.tif$", full.names = TRUE)
+ndvi_sughd_years  <- sub("^(\\d{4}).*$", "\\1", basename(ndvi_sughd_files))
+ndvi_sughd_images <- terra::rast(ndvi_sughd_files)
+names(ndvi_sughd_images) <- paste0("ndvi_", ndvi_sughd_years)
+
+# 2) Create Sughd-specific rasters
+
+# Mask: 1 wherever NDVI data exists, derived from first non-NA layer
+sughd_mask <- app(ndvi_sughd_images, fun = function(x) as.numeric(any(!is.na(x))))
+names(sughd_mask) <- "sughd_mask"
+
+# Conflict indicator: Sughd = 0 throughout
+conflict_rast_sughd <- sughd_mask * 0L
+names(conflict_rast_sughd) <- "state"  # use same column name as GBAO for easy binding
+
+# Hex grid for spatial clustering: 10 km, wider than GBAO's 5 km, to be conservative
+sughd_hex <- st_make_grid(
+  st_as_sf(as.polygons(sughd_mask)),
+  cellsize = 10000,
+  square   = FALSE
+) %>%
+  st_sf() %>%
+  mutate(hex_id = row_number())
+
+hexgrid_rast_sughd <- rasterize(vect(sughd_hex), sughd_mask, field = "hex_id")
+names(hexgrid_rast_sughd) <- "hex_id"
+
+# Pixel count (for filtering, same logic as GBAO)
+ndvi_count_sughd <- app(ndvi_sughd_images, fun = function(x) sum(!is.na(x)))
+names(ndvi_count_sughd) <- "ndvi_count"
+
+# 3) Stack and convert to dataframe
+sughd_stack    <- c(ndvi_sughd_images, ndvi_count_sughd, conflict_rast_sughd, hexgrid_rast_sughd)
+sughd_stack_df <- as.data.frame(sughd_stack, xy = TRUE, na.rm = FALSE)
+sughd_stack_df <- sughd_stack_df %>%
+  filter(ndvi_count > 5) %>%
+  mutate(pixel_id = seq_len(n()) + max(df_long$pixel_id),
+       hex_id   = hex_id      + max(df_long$hex_id, na.rm = TRUE))
+})
+```
+
+### 5.7.1 Sughd DiD
+
+```{r, Sugh-df}
+run_if({
+# Reshape Sughd data to long
+
+sughd_long <- sughd_stack_df %>%
+  
+  pivot_longer(
+    cols      = starts_with("ndvi_"),
+    names_to  = "year",
+    values_to = "ndvi"
+  ) %>%
+  
+  mutate(
+    year = as.numeric(gsub("ndvi_", "", year)),
+    
+    # Match df_long structure
+    country = "Tajikistan",
+    
+    # Sughd never exposed to conflict
+    treated = 0,
+    
+    # Civil war starts 1992
+    post = ifelse(year >= 1992, 1, 0),
+    
+    event_time = year - 1992,
+    
+    # Region label
+    region = "Sughd"
+  ) %>%
+  
+  select(
+    x, y, pixel_id, hex_id,
+    year, ndvi,
+    country,
+    treated,
+    post,
+    event_time,
+    region
+  )
+})
+```
+
+```{r, sughd-afg-es}
+run_if({
+afg_sughd <- bind_rows(
+
+  df_long %>%
+    filter(country == "Afghanistan") %>%
+    mutate(treated = 0),
+
+  sughd_long %>%
+    mutate(treated = 1)
+)
+
+es_sughd <- feols(
+
+  ndvi ~ i(event_time, treated, ref = -1) |
+    pixel_id + year,
+    cluster = ~hex_id,
+    data = afg_sughd
+)
+})
+```
+
+
+```{r, sughd-series}
+run_if({
+# Average coefficient and SE for event_time 0:10
+
+coefs_sughd <- broom::tidy(es_sughd) %>%
+  filter(str_detect(term, "event_time::")) %>%
+  mutate(event_time = as.numeric(str_extract(term, "-?\\d+"))) %>%
+  filter(event_time %in% 0:10)
+
+avg_est <- mean(coefs_sughd$estimate)
+# Joint SE using the full vcov (correct, accounts for covariance)
+b   <- coef(es_sughd)
+V   <- vcov(es_sughd)
+sel <- names(b)[str_detect(names(b), "event_time::") &
+                  as.numeric(str_extract(names(b), "-?\\d+")) %in% 0:10 &
+                  !is.na(as.numeric(str_extract(names(b), "-?\\d+")))]
+n   <- length(sel)
+w   <- rep(1/n, n)                        # equal weights (simple average)
+avg_se <- sqrt(t(w) %*% V[sel, sel] %*% w)
+
+cat(sprintf("Post-conflict average (t = 0–10):  est = %.4f,  SE = %.4f\n",
+            avg_est, avg_se))
+
+# Build plot-A-style series for es_sughd
+coefs_sughd_all <- broom::tidy(es_sughd) %>%
+  filter(str_detect(term, "event_time::")) %>%
+  mutate(event_time = as.numeric(str_extract(term, "-?\\d+")))
+
+# Range to display, mirroring max_time from the other event-study plots
+max_time <- 11   # adjust if desired
+ref_time <- -1
+
+data_sughd <- coefs_sughd_all %>%
+  filter(event_time <= max_time) %>%
+  transmute(
+    event_time,
+    estimate,
+    std.error,
+    ci_lower = estimate - 1.96 * std.error,
+    ci_upper = estimate + 1.96 * std.error,
+    group    = "Conflict"
+  ) %>%
+  bind_rows(tibble(event_time = ref_time, estimate = 0, std.error = 0,
+                   ci_lower = 0, ci_upper = 0, group = "Conflict")) %>%
+  arrange(event_time)
+
+y_range_sughd <- range(c(data_sughd$ci_lower, data_sughd$ci_upper),
+                       na.rm = TRUE) + c(-0.005, 0.005)
+
+# Plot (Panel-A style)
+plot_sughd <- ggplot(data_sughd,
+                     aes(x = event_time, y = estimate,
+                         color = group, fill = group)) +
+  layer_baseline(data_sughd) +
+  reference_lines +
+  scale_x_continuous(breaks = seq(-5, max_time, by = 5)) +
+  scale_color_manual(values = c("Conflict" = "black")) +
+  scale_fill_manual(values  = c("Conflict" = "black")) +
+  coord_cartesian(xlim = c(-5, max_time),
+                  ylim = y_range_sughd) +
+  labs(x = "Years to Conflict", y = "Effect on Forest NDVI",
+       color = NULL, fill = NULL) +
+  es_theme() +
+  theme(legend.position = "none")
+
+plot_sughd
+ggsave(here::here("figures", "sughd_did.png"),
+       plot_sughd, width = 5, height = 5, dpi = 600)
+})
+```
+
+### 5.7.2 Sughd RD
+
+```{r, sughd-leskhoz-RD}
+run_if({
+sughd_tenure <- terra::vect(file.path(wd_1, "assets", "analysis", "sughd_forest_leskhoz.shp"))
+
+# 1) Fix leskhoz
+sughd_tenure_fixed <- sughd_tenure
+sughd_tenure_fixed$leskhoz[is.na(sughd_tenure_fixed$leskhoz)] <- 0L
+
+# Project tenure to match NDVI raster CRS if needed
+if (!same.crs(sughd_tenure_fixed, sughd_mask)) {
+  sughd_tenure_fixed <- project(sughd_tenure_fixed, crs(sughd_mask))
+}
+
+# Take the maximum value
+leskhoz_rast_sughd <- rasterize(sughd_tenure_fixed, sughd_mask,
+                           field = "leskhoz", fun = max)
+
+# Pixels inside Sughd extent but not covered by any polygon → 0 (control)
+leskhoz_rast_sughd <- ifel(is.na(leskhoz_rast_sughd) & !is.na(sughd_mask), 0L, leskhoz_rast_sughd)
+names(leskhoz_rast_sughd) <- "leskhoz"
+
+# 2) Signed distance to leskhoz = 1 boundary (km)
+# Dissolve all leskhoz=1 polygons into one shape, extract the border as lines
+leskhoz_dissolved <- aggregate(sughd_tenure_fixed[sughd_tenure_fixed$leskhoz == 1, ])
+leskhoz_boundary  <- as.lines(leskhoz_dissolved)
+
+dist_to_boundary <- distance(sughd_mask, leskhoz_boundary) / 1000   # metres → km
+
+# Inside leskhoz is positive, outside is negative
+sign_rast   <- ifel(leskhoz_rast_sughd == 1L,  1L, -1L)
+dist_signed <- dist_to_boundary * sign_rast
+names(dist_signed) <- "dist_km"
+
+# 3) Delta NDVI: mean(1988–1991) − mean(1992–1997)
+pre_idx  <- which(ndvi_sughd_years %in% as.character(1988:1991))
+post_idx <- which(ndvi_sughd_years %in% as.character(1992:1997))
+
+ndvi_pre        <- mean(ndvi_sughd_images[[pre_idx]],  na.rm = TRUE)
+ndvi_post       <- mean(ndvi_sughd_images[[post_idx]], na.rm = TRUE)
+delta_ndvi_rast <- ndvi_post - ndvi_pre          # negative = decline post-collapse 
+names(delta_ndvi_rast) <- "delta_ndvi"
+
+# 4) Transform the stack to a flat dataframe
+df_leskhoz <- as.data.frame(
+  c(delta_ndvi_rast, dist_signed, leskhoz_rast_sughd, hexgrid_rast_sughd),
+  xy = TRUE, na.rm = TRUE)
+
+rd_sughd <- feols(delta_ndvi ~ leskhoz + dist_km + leskhoz:dist_km,
+                  cluster = ~hex_id,
+                  data = filter(df_leskhoz, abs(dist_km) <= 0.438))
+
+# 5) Plot formatting
+make_plot_data_sup <- function(df,
+                               dist_km_range = c(-2.5, 2.5),
+                               bin_width     = 0.03,
+                               cluster_var   = "hex_id",
+                               min_clusters  = 2) {
+
+  breaks <- seq(dist_km_range[1], dist_km_range[2], by = bin_width)
+
+  d <- df %>%
+    filter(!is.na(.data[[cluster_var]]), !is.na(delta_ndvi), !is.na(dist_km)) %>%
+    mutate(bin = cut(dist_km, breaks = breaks)) %>%
+    filter(!is.na(bin)) %>%
+    droplevels()
+
+  meta <- d %>%
+    group_by(bin) %>%
+    summarise(mean_dist = mean(dist_km),
+              mean_raw  = mean(delta_ndvi),          # fallback + sanity check
+              n         = n(),
+              n_clust   = n_distinct(.data[[cluster_var]]),
+              .groups   = "drop")
+
+  # Saturated in bin dummies
+  m <- feols(delta_ndvi ~ 0 + bin, data = d,
+             cluster = reformulate(cluster_var))
+
+  est <- tibble(term      = names(coef(m)),
+                mean_ndvi = as.numeric(coef(m)),
+                se_ndvi   = as.numeric(se(m))) %>%
+    mutate(bin = factor(sub("^bin", "", term), levels = levels(d$bin))) %>%
+    select(bin, mean_ndvi, se_ndvi)
+
+  meta %>%
+    left_join(est, by = "bin") %>%
+    mutate(
+      mean_ndvi = coalesce(mean_ndvi, mean_raw),
+      supported = n_clust >= min_clusters & is.finite(se_ndvi),
+      se_ndvi   = if_else(supported, se_ndvi, NA_real_),
+      crit      = qt(0.975, pmax(n_clust - 1, 1)),   # not 1.96 — G is small in places
+      ci_lo     = mean_ndvi - crit * se_ndvi,
+      ci_hi     = mean_ndvi + crit * se_ndvi
+    ) %>%
+    arrange(mean_dist)
+}
+
+# 6) RD plot function for this supplementary figure
+plot_rd_sup <- function(plot_data,
+                        treated_label,
+                        accent_color,
+                        label_color    = accent_color,
+                        panel_label    = NULL,
+                        x_label        = "Distance to boundary (km)",
+                        xlim           = c(-2.5, 2.0),
+                        ylim           = c(-0.2, 0.2),
+                        cap_frac       = 0.01,   # main fig: 0.02 km / 2.0 km window
+                        smooth_right   = "loess",
+                        label_y_offset = 0.1) {
+
+  cap_w <- cap_frac * diff(xlim)          # 0.115 km at xlim = c(-9.5, 2)
+  y_max <- max(plot_data$mean_ndvi, na.rm = TRUE)
+
+  p <- ggplot(plot_data, aes(x = mean_dist, y = mean_ndvi)) +
+
+    annotate("rect", xmin = 0, xmax = Inf, ymin = -Inf, ymax = Inf,
+             fill = accent_color, alpha = 0.05) +
+    geom_vline(xintercept = 0, linetype = "solid", color = accent_color) +
+
+    annotate("text", x = 0, y = y_max - label_y_offset,
+             label = treated_label, hjust = -0.1, vjust = 1.5, color = label_color) +
+    annotate("text", x = 0, y = y_max - label_y_offset,
+             label = "Control", hjust = 1.3, vjust = 1.5, color = "black") +
+
+    geom_errorbar(data = ~ filter(.x, supported),
+                  aes(ymin = ci_lo, ymax = ci_hi),
+                  color = "black", width = cap_w, linewidth = 0.4) +
+
+    geom_point(aes(shape = supported),
+               color = "black", fill = "white", size = 1.5, stroke = 0.5) +
+    scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 21),
+                       breaks = c(TRUE, FALSE), guide = "none") +
+
+    geom_smooth(data = ~ filter(.x, mean_dist < 0),
+                method = "loess", formula = y ~ x,
+                se = FALSE, color = "blue", linewidth = 1) +
+    geom_smooth(data = ~ filter(.x, mean_dist >= 0),
+                method = smooth_right, formula = y ~ x,
+                se = FALSE, color = "blue", linewidth = 1) +
+
+    coord_cartesian(xlim = xlim, ylim = ylim) +
+    labs(x = x_label, y = "\u0394NDVI (Post \u2013 Pre)") +
+    theme_minimal() +
+    theme(
+      panel.border       = element_rect(color = "black", fill = NA, linewidth = 1),
+      axis.text.y        = element_text(size = 12, color = "black", angle = 90, hjust = 0.5),
+      axis.text.x        = element_text(size = 11, color = "black"),
+      panel.grid.major.x = element_line(linetype = "dotted", color = "gray70"),
+      panel.grid.minor.x = element_blank(),
+      panel.grid.major.y = element_line(linetype = "dotted", color = "gray70"),
+      panel.grid.minor.y = element_blank(),
+      legend.position    = "none",
+      plot.margin        = margin(t = 0, r = 5.5, b = 5.5, l = 5.5)
+    )
+
+  if (!is.null(panel_label)) {
+    p <- p + annotate("text", x = -Inf, y = Inf, label = panel_label,
+                      size = 7, fontface = "bold", vjust = 1.5, hjust = -0.5)
+  }
+  p
+}
+
+# 7) Count strip and stack
+plot_count_strip <- function(plot_data,
+                             xlim         = c(-2.5, 2.0),
+                             bin_width    = 0.03,
+                             bar_fill     = "grey45",
+                             accent_color = NA) {
+
+  ggplot(plot_data, aes(x = mean_dist, y = n)) +
+    {if (!is.na(accent_color))
+      annotate("rect", xmin = 0, xmax = Inf, ymin = -Inf, ymax = Inf,
+               fill = accent_color, alpha = 0.05)} +
+    geom_col(width = bin_width, fill = bar_fill) +
+    geom_vline(xintercept = 0,
+               colour = ifelse(is.na(accent_color), "grey40", accent_color),
+               linewidth = 0.4) +
+    scale_y_continuous(trans  = "log10",
+                       breaks = c(1, 10, 100, 1000, 10000),
+                       labels = c("1", "10", "100", "1k", "10k"),
+                       expand = expansion(mult = c(0, 0.05))) +
+    coord_cartesian(xlim = xlim) +
+    labs(y = "Pixels") +
+    theme_minimal() +
+    theme(
+      axis.title.x       = element_blank(),
+      axis.text.x        = element_blank(),
+      axis.ticks.x       = element_blank(),
+      axis.title.y       = element_text(size = 8, colour = "grey25"),
+      axis.text.y        = element_text(size = 7, colour = "grey25"),
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor   = element_blank(),
+      panel.grid.major.y = element_line(linetype = "dotted", colour = "gray80"),
+      panel.border       = element_blank(),
+      plot.margin        = margin(t = 2, r = 5.5, b = 1, l = 5.5)
+    )
+}
+
+attach_strip <- function(main, strip, strip_height = 1, main_height = 6) {
+  # Requires library(patchwork)
+  strip / main + plot_layout(heights = c(strip_height, main_height))
+}
+
+# 8) Build & Plot
+xlim      <- c(-1.5, 0.5)
+bin_width <- 0.03
+
+pd_leskhoz <- make_plot_data_sup(df_leskhoz, dist_km_range = c(-2.5, 2.5), bin_width = bin_width)
+
+sughd_main <- plot_rd_sup(
+  pd_leskhoz,
+  treated_label  = "Treated (leskhoz)",
+  accent_color   = "red",
+  label_color    = "darkred",
+  x_label        = "Distance to leskhoz boundary (km)",
+  xlim           = xlim,
+  smooth_right   = "loess"
+)
+
+sughd_strip <- plot_count_strip(
+  pd_leskhoz, 
+  xlim         = xlim, 
+  bin_width    = bin_width, 
+  accent_color = "red"
+)
+
+# Combine using patchwork
+sughd_rd_plot <- attach_strip(sughd_main, sughd_strip)
+sughd_rd_plot
+
+# 9) Save
+ggsave(here("figures", "sughd_RD.png"), sughd_rd_plot, width = 7.5, height = 4.05, dpi = 600)
+})
+```
+
+## 5.8 DiD robustness table
+
+```{r, estimate-robustness}
+# Supplementary robustness table
+cfg_rb <- list(
+  periods       = 0:10,   # same post window as the main table
+  d_est         = 3,      # decimals on coefficients
+  conley_cutoff = 5,      # km
+  lat           = "lat",  # degrees -- NOT y, which is projected metres
+  lon           = "lon"   # degrees -- NOT x, which is projected metres
+)
+
+# 1) Estimation sample (identical construction to the main table)
+df_est <- df_ebal %>%
+  dplyr::filter(event_time <= max(cfg_rb$periods)) %>%
+  dplyr::mutate(post = as.integer(event_time >= min(cfg_rb$periods)))
+
+has_conley <- all(c(cfg_rb$lat, cfg_rb$lon) %in% names(df_est))
+if (has_conley)
+  stopifnot(max(abs(df_est[[cfg_rb$lon]]), na.rm = TRUE) <= 180,
+            max(abs(df_est[[cfg_rb$lat]]), na.rm = TRUE) <=  90)
+
+# 2) MSAVI estimation sample
+df_msavi_est <- df_est
+
+message(sprintf("MSAVI sample: %s obs, %s pixels, %s with usable climate",
+                format(nrow(df_msavi_est), big.mark = ","),
+                format(length(unique(df_msavi_est$pixel_id)), big.mark = ","),
+                format(sum(stats::complete.cases(
+                  df_msavi_est[, c("msavi", "temp", "precip", "precip_lag1",
+                                   "ebal_weight")])), big.mark = ",")))
+
+# 3) Model fits
+rhs_core <- paste("post:treated + post:leskhoz_present + post:treated_leskhoz_good",
+                  "+ precip + temp + precip_lag1")
+
+fml <- function(dv, rhs = rhs_core, fe = "pixel_id + year^cluster") {
+  f <- stats::as.formula(paste(dv, "~", rhs, "|", fe))
+  environment(f) <- globalenv()
+  f
+}
+
+# (1) Preferred specification
+m_pref <- feols(
+  fml("ndvi"),
+  data = df_est, weights = ~ebal_weight, cluster = ~hex_id
+)
+
+# (2) Year FE only, dropping the village-pair interaction
+m_yfe <- feols(
+  fml("ndvi", fe = "pixel_id + year"),
+  data = df_est, weights = ~ebal_weight, cluster = ~hex_id
+)
+
+# (3) Day-of-year harmonics
+m_doy <- feols(
+  fml("ndvi", rhs = paste(rhs_core, "+ doy_sin + doy_cos")),
+  data = df_est, weights = ~ebal_weight, cluster = ~hex_id
+)
+
+# (4) MSAVI outcome
+m_msavi <- feols(
+  fml("msavi"),
+  data = df_msavi_est, weights = ~ebal_weight, cluster = ~hex_id
+)
+
+# (5) Preferred specification with Conley (5 km) vcov 
+vc_conley <- if (has_conley) {
+  fixest::vcov_conley(
+    lat    = stats::as.formula(paste("~", cfg_rb$lat)),
+    lon    = stats::as.formula(paste("~", cfg_rb$lon)),
+    cutoff = cfg_rb$conley_cutoff
+  )
+} else NULL
+```
+
+```{r, robustness-table}
+# 1) Table builder
+create_robustness_table <- function(cols,
+                                    terms = list(
+                                      c("post:treated",
+                                        "Effect in private land"),
+                                      c("post:leskhoz_present",
+                                        "Additional effect in unmanaged commons"),
+                                      c("post:treated_leskhoz_good",
+                                        "Additional effect in commons from management")
+                                    ),
+                                    d_est       = cfg_rb$d_est,
+                                    periods     = cfg_rb$periods,
+                                    caption     = paste("Robustness of the Tenure-Specific",
+                                                        "Conflict Effects"),
+                                    label       = "robustness_estimates",
+                                    float_env   = "table",   # "table*" if the
+                                                             # supplement is two-column
+                                    placement   = "!hbp",
+                                    output_path = NULL) {
+  k  <- length(cols)
+  nc <- k + 1
+
+  # Formatting
+  stars <- function(p) dplyr::case_when(
+    p < 0.01 ~ "***",
+    p < 0.05 ~ "**",
+    p < 0.10 ~ "*",
+    TRUE     ~ ""
+  )
+
+  fmt <- function(x) {
+    if (is.null(x) || is.na(x$estimate)) return(list(coef = "", se = ""))
+    list(coef = sprintf(paste0("%.", d_est, "f%s"), x$estimate, stars(x$p.value)),
+         se   = sprintf(paste0("(%.", d_est, "f)"),  x$std.error))
+  }
+
+  # Coefficient table honouring a column-specific vcov (Conley in col 5)
+  ct_of <- function(cl) {
+    if (is.null(cl$vcov)) fixest::coeftable(cl$model)
+    else                  fixest::coeftable(cl$model, vcov = cl$vcov)
+  }
+
+  # Matching vcov, needed for the covariance term when a row sums coefficients
+  vcov_of <- function(cl) {
+    if (is.null(cl$vcov)) stats::vcov(cl$model)
+    else                  stats::vcov(cl$model, vcov = cl$vcov)
+  }
+
+  # Name lookup fallback
+  resolve <- function(nms, term) {
+    i <- match(term, nms)
+    if (is.na(i)) {
+      parts <- strsplit(term, ":", fixed = TRUE)[[1]]
+      hit   <- which(vapply(nms, function(n) {
+        np <- strsplit(n, ":", fixed = TRUE)[[1]]
+        length(np) == length(parts) && setequal(np, parts)
+      }, logical(1)))
+      if (length(hit) != 1L) return(NA_character_)
+      i <- hit
+    }
+    nms[i]
+  }
+
+  grab <- function(cl, ct, spec) {
+    parts <- trimws(strsplit(spec, "+", fixed = TRUE)[[1]])
+
+    if (length(parts) == 1L) {
+      nm <- resolve(rownames(ct), parts)
+      if (is.na(nm)) return(NULL)
+      i <- match(nm, rownames(ct))
+      return(list(estimate = ct[i, 1], std.error = ct[i, 2], p.value = ct[i, 4]))
+    }
+
+    b <- stats::coef(cl$model)
+    k <- vapply(parts, function(p) resolve(names(b), p), character(1),
+                USE.NAMES = FALSE)
+    if (anyNA(k)) return(NULL)
+    V   <- vcov_of(cl)
+    est <- sum(b[k])
+    se  <- sqrt(sum(V[k, k]))          # V11 + V22 + 2*V12
+    list(estimate = est, std.error = se,
+         p.value  = 2 * stats::pnorm(-abs(est / se)))
+  }
+
+  cts <- lapply(cols, ct_of)
+
+  # Row formatting
+  amp <- function(v) paste(v, collapse = " & ")
+
+  coef_block <- function(lab, spec) {
+    cells <- Map(function(cl, ct) fmt(grab(cl, ct, spec)), cols, cts)
+    paste0(
+      lab, " & ", amp(vapply(cells, `[[`, character(1), "coef")), " \\\\\n",
+      " & ",      amp(vapply(cells, `[[`, character(1), "se")),   " \\\\[0.5ex]\n"
+    )
+  }
+
+  row  <- function(lab, vals) paste0(lab, " & ", amp(vals), " \\\\\n")
+  yn   <- function(g) vapply(cols, function(c) if (isTRUE(g(c))) "Yes" else "No",
+                             character(1))
+  pull <- function(field) vapply(cols, function(c) as.character(c[[field]]),
+                                 character(1))
+
+  n_obs <- vapply(cols, function(c) format(c$model$nobs, big.mark = ","), character(1))
+  r2v   <- vapply(cols, function(c) sprintf("%.5f", fixest::r2(c$model, "r2")),  character(1))
+  wr2v  <- vapply(cols, function(c) sprintf("%.5f", fixest::r2(c$model, "wr2")), character(1))
+
+  period_note <- sprintf("event years %d--%d", min(periods), max(periods))
+
+  # LaTeX
+  l <- paste0(
+    "\\begin{landscape}\\begin{", float_env, "}[", placement, "]\n",
+    "\\centering\n",
+    "\\caption{", caption, "}\n",
+    "\\label{", label, "}\n",
+    "\\resizebox{\\ifdim\\width>\\linewidth\\linewidth\\else\\width\\fi}{!}{\n",
+    "\\begin{tabular}[t]{l", strrep("c", k), "}\n",
+    "\\toprule\\toprule\n",
+    row("", sprintf("(%d)", seq_len(k))),
+    row("", pull("short")),
+    "\\midrule\n",
+
+    paste0(vapply(terms, function(t) coef_block(t[2], t[1]), character(1)),
+           collapse = ""),
+
+    "\\midrule\n",
+    "\\multicolumn{", nc, "}{l}{\\textit{Fixed Effects:}} \\\\\n",
+    row("\\quad Pixel FE",
+        yn(function(c) TRUE)),
+    row("\\quad Year $\\times$ village-pair FE",
+        yn(function(c) identical(c$fe, "year_cluster"))),
+    row("\\quad Year FE",
+        yn(function(c) identical(c$fe, "year"))),
+    "\\midrule\n",
+    "\\multicolumn{", nc, "}{l}{\\textit{Controls:}} \\\\\n",
+    row("\\quad Temperature and precipitation",
+        yn(function(c) TRUE)),
+    row("\\quad Day-of-year acquisition",
+        yn(function(c) isTRUE(c$doy))),
+    "\\midrule\n",
+    row("Dependent variable", pull("dv")),
+    row("Observations",       n_obs),
+    row("$R^2$",              r2v),
+    row("Within $R^2$",       wr2v),
+    row("SE",                 pull("se")),
+    "\\bottomrule\\bottomrule\n",
+    "\\end{tabular}}\n",
+    "\\par\\vspace{0.5ex}\n",
+    "\\parbox{\\linewidth}{\\small\\textit{Notes:} ",
+    "All columns report difference-in-differences estimates on a single ",
+    "post-conflict indicator covering ", period_note, ", estimated on the ",
+    "entropy-balanced sample. The first reported term identifies the effect on ",
+    "private land. The next two rows correspond to the tenure interactions ",
+    "of Equation~\\ref{eq:leskhoz_interact}: the additional effect inside ",
+    "unmanaged commons ($\\theta$) and the additional effect of local management ",
+    "($\\zeta$). ",
+    "Column (1) reproduces the preferred specification of Table~",
+    "\\ref{treatment_effects}. ",
+    "Column (2) replaces the year $\\times$ village-pair fixed effects with ",
+    "unrestricted year fixed effects. ",
+    "Column (3) adds day-of-year acquisition harmonics to absorb residual phenological ",
+    "timing in the image composites. ",
+    "Column (4) re-estimates the preferred specification with MSAVI replacing ",
+    "NDVI as the regressand, drawn from the same entropy-balanced panel with the same ",
+    "weights. ",
+    "Coefficients are on the MSAVI scale and are therefore not directly ",
+    "comparable in magnitude to columns (1)--(3). ",
+    # Column (5) exists only when the panel carries coordinates, so the sentence describing it has to come and go with the column itself.
+    if (k >= 5)
+      paste0("Column (5) is the same fit as column (1) with Conley spatial ",
+             "standard errors (", cfg_rb$conley_cutoff, "\\,km cutoff) in ",
+             "place of hexbin clustering, so the point estimates ",
+             "are identical by construction. ") else "",
+    "Standard errors in parentheses. ",
+    "\\mbox{*** $p<0.01$, ** $p<0.05$, * $p<0.10$.}}\n",
+    "\\end{", float_env, "}\n",
+    "\\end{landscape}\n"
+  )
+
+  if (!is.null(output_path)) writeLines(l, output_path)
+  invisible(l)
+}
+
+# 4) Column specification
+cols_rb <- list(
+  list(model = m_pref,  short = "Preferred",     dv = "NDVI",
+       fe = "year_cluster", doy = FALSE, se = "Hexbin (5\\,km)"),
+  list(model = m_yfe,   short = "Year FE",       dv = "NDVI",
+       fe = "year",         doy = FALSE, se = "Hexbin (5\\,km)"),
+  list(model = m_doy,   short = "Day-of-year",   dv = "NDVI",
+       fe = "year_cluster", doy = TRUE,  se = "Hexbin (5\\,km)"),
+  list(model = m_msavi, short = "MSAVI outcome", dv = "MSAVI",
+       fe = "year_cluster", doy = FALSE, se = "Hexbin (5\\,km)")
+)
+
+if (!is.null(vc_conley))
+  cols_rb <- c(cols_rb, list(
+    list(model = m_pref,  short = "Conley SE",     dv = "NDVI",
+         fe = "year_cluster", doy = FALSE, se = "Conley (5\\,km)",
+         vcov = vc_conley)
+  ))
+
+# 5) Call
+create_robustness_table(cols_rb,
+                        label       = "tab:robustness",
+                        output_path = here("tables", "estimate_robustness.tex"))
+```
+
+## 5.9 Shurobod robustness check
+
+### 5.9.1 Village pair delineation
+
+```{r, load-shurobod-assets}
+# 1) Vector
+afg_places_shurobod <- sf::st_read(here("assets", "shurobod-robustness", "afg_places_shurobod.gpkg"))
+tjk_places_shurobod <- sf::st_read(here("assets", "shurobod-robustness", "tjk_places_shurobod.gpkg"))
+border_shurobod     <- sf::st_read(here("assets", "shurobod-robustness", "tajikistan_line.gpkg"))
+AOI_shurobod        <- sf::st_read(here("assets", "shurobod-robustness", "tjk_border_buffer_shurobod.gpkg"))
+
+# 2) Raster grid, taken from the Shurobod NDVI so that the village pairs align with the outcome
+ndvi_files_shurobod <- list.files(here("assets", "shurobod-robustness", "ndvi_summerMax_forestKhatlon"), pattern = "\\.tif$", full.names = TRUE)
+blank_rast_shurobod <- terra::rast(terra::rast(ndvi_files_shurobod[1])) # Geometry only, no values
+
+# 3) Split the AOI at the border (the buffer is one polygon covering both countries)
+buffer_shurobod <- st_geometry(AOI_shurobod) %>%
+  lwgeom::st_split(st_geometry(border_shurobod)) %>%
+  st_collection_extract("POLYGON")
+stopifnot(length(buffer_shurobod) == 2)
+
+# Label each side by the country whose villages fall inside it
+n_tjk_inside <- lengths(st_intersects(buffer_shurobod, tjk_places_shurobod))
+n_afg_inside <- lengths(st_intersects(buffer_shurobod, afg_places_shurobod))
+buffer_shurobod <- st_sf(
+  country  = ifelse(n_tjk_inside > n_afg_inside, "Tajikistan", "Afghanistan"),
+  geometry = buffer_shurobod
+)
+
+# Every village must sit on its own country's side
+stopifnot(
+  setequal(buffer_shurobod$country, c("Afghanistan", "Tajikistan")),
+  all(lengths(st_intersects(afg_places_shurobod, buffer_shurobod[buffer_shurobod$country == "Afghanistan", ])) == 1),
+  all(lengths(st_intersects(tjk_places_shurobod, buffer_shurobod[buffer_shurobod$country == "Tajikistan", ])) == 1)
+)
+```
+
+```{r, village-matching-shurobod}
+# 1) Combine villages from both countries
+villages_shurobod <- bind_rows(
+  afg_places_shurobod %>% mutate(country = "Afghanistan"),
+  tjk_places_shurobod %>% mutate(country = "Tajikistan")
+)
+coords_shurobod <- st_coordinates(villages_shurobod)
+
+# 2) Spatial clustering with k-means
+# Same ratio of clusters to villages as the main AOI (150 centres for 235 villages)
+k_shurobod <- round(nrow(villages_shurobod) * 150 / 235)
+# Start from Ward centres: random starts give different pairs with each seed at this sample size
+ward_shurobod    <- cutree(hclust(dist(coords_shurobod), method = "ward.D2"), k = k_shurobod)
+centres_shurobod <- apply(coords_shurobod, 2, function(v) tapply(v, ward_shurobod, mean))
+km_shurobod      <- kmeans(coords_shurobod, centers = centres_shurobod, iter.max = 50)
+villages_shurobod$cluster <- km_shurobod$cluster
+
+# 3) Tessellate each country, clip to its side of the AOI, and merge tiles by cluster
+tessellate_shurobod <- function(ctry) {
+  seeds <- villages_shurobod %>% filter(country == ctry)
+  side  <- buffer_shurobod %>% filter(country == ctry)
+  xy    <- st_coordinates(seeds)
+
+  # The default window hugs the villages, so set it to the AOI to leave no gaps
+  bb    <- st_bbox(AOI_shurobod)
+  tiles <- deldir(xy[, 1], xy[, 2], rw = c(bb["xmin"], bb["xmax"], bb["ymin"], bb["ymax"])) %>%
+    tile.list()
+
+  geom <- lapply(tiles, function(tile) {
+    ring <- cbind(tile$x, tile$y)
+    st_polygon(list(rbind(ring, ring[1, ])))
+  })
+  idx <- vapply(tiles, function(tile) as.integer(tile$ptNum), integer(1)) # Seed that generated each tile
+
+  seeds %>%
+    st_drop_geometry() %>%
+    slice(idx) %>%
+    mutate(geometry = st_sfc(geom, crs = st_crs(seeds))) %>%
+    st_as_sf() %>%
+    st_set_agr("constant") %>%
+    st_intersection(st_geometry(side)) %>%
+    group_by(country, cluster) %>%
+    summarize(
+      geometry     = st_union(geometry),
+      village_name = first(FIRST_name),
+      n_villages   = n(),
+      pop          = sum(FIRST_popu, na.rm = TRUE),
+      .groups      = "drop"
+    )
+}
+
+afg_tess_shurobod <- tessellate_shurobod("Afghanistan")
+tjk_tess_shurobod <- tessellate_shurobod("Tajikistan")
+```
+
+```{r, village-merge-shurobod}
+# 1) Optimal 1:1 matching on the distance between cluster centroids
+afg_centroid_shurobod <- st_centroid(st_geometry(afg_tess_shurobod))
+tjk_centroid_shurobod <- st_centroid(st_geometry(tjk_tess_shurobod))
+dist_shurobod <- st_distance(afg_centroid_shurobod, tjk_centroid_shurobod) %>%
+  units::drop_units()
+
+# solve_LSAP needs rows <= columns, so transpose if Afghanistan has more clusters
+n_pairs_shurobod <- min(dim(dist_shurobod))
+if (nrow(dist_shurobod) <= ncol(dist_shurobod)) {
+  afg_match <- seq_len(n_pairs_shurobod)
+  tjk_match <- as.integer(solve_LSAP(dist_shurobod))
+} else {
+  afg_match <- as.integer(solve_LSAP(t(dist_shurobod)))
+  tjk_match <- seq_len(n_pairs_shurobod)
+}
+
+# 2) Assign new pair IDs. Surplus clusters join the nearest matched cluster in their own country
+assign_pairs <- function(centroids, matched) {
+  pair <- rep(NA_integer_, length(centroids))
+  pair[matched] <- seq_along(matched)
+  surplus <- which(is.na(pair))
+  if (length(surplus) > 0) {
+    pair[surplus] <- pair[matched][st_nearest_feature(centroids[surplus], centroids[matched])]
+  }
+  pair
+}
+afg_tess_shurobod$pair_id <- assign_pairs(afg_centroid_shurobod, afg_match)
+tjk_tess_shurobod$pair_id <- assign_pairs(tjk_centroid_shurobod, tjk_match)
+
+# 3) Combine into one polygon per country and pair
+combined_tess_shurobod <- bind_rows(afg_tess_shurobod, tjk_tess_shurobod) %>%
+  group_by(country, pair_id) %>%
+  summarize(
+    geometry     = st_union(geometry),
+    village_name = first(village_name),
+    n_villages   = sum(n_villages),
+    pop          = sum(pop),
+    .groups      = "drop"
+  ) %>%
+  mutate(id = paste0(substr(country, 1, 1), pair_id))
+
+# Every pair must appear exactly once per country
+stopifnot(all(table(combined_tess_shurobod$pair_id, combined_tess_shurobod$country) == 1))
+
+# 4) Rasterise to a single village pair layer
+village_pair_rast_shurobod <- rasterize(vect(combined_tess_shurobod), blank_rast_shurobod, field = "pair_id")
+village_pair_rast_shurobod <- mask(village_pair_rast_shurobod, vect(AOI_shurobod))
+names(village_pair_rast_shurobod) <- "village_pair"
+
+# Every AOI cell must belong to a pair
+aoi_rast_shurobod <- rasterize(vect(AOI_shurobod), blank_rast_shurobod)
+n_gap_shurobod <- global(!is.na(aoi_rast_shurobod) & is.na(village_pair_rast_shurobod), "sum")[1, 1]
+stopifnot(n_gap_shurobod == 0)
+
+writeRaster(village_pair_rast_shurobod,
+            here("assets", "shurobod-robustness", "village_pair_shurobod.tif"),
+            datatype = "INT2U", overwrite = TRUE)
+
+# 5) Plot
+tessellation_plot_shurobod <- ggplot(combined_tess_shurobod) +
+  geom_sf(aes(fill = factor(pair_id)), color = "white", size = 0.2) + # Fill by pair, outline in white
+  geom_sf(data = st_intersection(st_geometry(border_shurobod), st_geometry(AOI_shurobod)), linewidth = 0.8) +
+  geom_sf(data = villages_shurobod, aes(shape = country), size = 1.5) +
+  scale_fill_viridis(option = "turbo", discrete = TRUE, guide = "none") +
+  labs(shape = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+ggsave(here("figures", "village_tesselation_shurobod.png"), tessellation_plot_shurobod, width = 7, height = 8, dpi = 600)
+```
+
+### 5.9.2 Shurobod DiD
+
+```{r, shurobod-panel}
+# 1) Stack NDVI, climate, country side and village pair rasters, masked to the AOI
+ndvi_years_shurobod  <- sub("^(\\d{4}).*$", "\\1", basename(ndvi_files_shurobod))
+ndvi_images_shurobod <- terra::rast(ndvi_files_shurobod)
+names(ndvi_images_shurobod) <- paste0("ndvi_", ndvi_years_shurobod)
+
+# Count non-NA NDVI observations per pixel across years
+ndvi_count_shurobod <- sum(!is.na(ndvi_images_shurobod))
+names(ndvi_count_shurobod) <- "ndvi_count"
+
+# ERA5 climate, reprojected to the Shurobod NDVI grid. The year before the panel is kept for the precipitation lag
+load_era5_shurobod <- function(folder, prefix) {
+  files <- list.files(folder, pattern = "\\.tif$", full.names = TRUE)
+  yrs   <- sub("^(\\d{4}).*$", "\\1", basename(files))
+  keep  <- as.integer(yrs) %in% c(min(as.integer(ndvi_years_shurobod)) - 1, as.integer(ndvi_years_shurobod))
+  r     <- terra::project(terra::rast(files[keep]), blank_rast_shurobod)
+  names(r) <- paste0(prefix, "_", yrs[keep])
+  r
+}
+era5temp_shurobod   <- load_era5_shurobod(here("assets", "era5_winterTemp", "ERA5_winterTemp"), "temp")
+era5precip_shurobod <- load_era5_shurobod(here("assets", "era5_annualPrecip", "ERA5_precip"), "precip")
+
+state_rast_shurobod <- rasterize(vect(buffer_shurobod), blank_rast_shurobod, field = "country") # Country
+names(state_rast_shurobod) <- "country"
+
+stack_shurobod <- c(ndvi_images_shurobod, ndvi_count_shurobod, era5temp_shurobod, era5precip_shurobod,
+                    state_rast_shurobod, village_pair_rast_shurobod) %>%
+  mask(vect(AOI_shurobod))
+
+# 2) Keep only cells with more than five years of NDVI data, then extract the stack for those cells
+valid_cells_shurobod <- which(values(stack_shurobod[["ndvi_count"]], mat = FALSE) > 5)
+stack_df_shurobod <- terra::extract(stack_shurobod, valid_cells_shurobod, xy = TRUE) %>%
+  filter(!is.na(country), !is.na(village_pair)) %>%
+  mutate(
+    pixel_id = row_number(),
+    country  = as.character(country),
+    treated  = ifelse(country == "Tajikistan", 1, 0)
+  )
+
+# 3) Hex grid for spatial clustering (5 km, as in the main AOI)
+hex_grid_shurobod <- st_make_grid(AOI_shurobod, cellsize = 5000, square = FALSE) %>%
+  st_sf() %>%
+  mutate(hex_id = row_number())
+
+points_shurobod <- st_as_sf(stack_df_shurobod, coords = c("x", "y"), crs = st_crs(AOI_shurobod))
+stack_df_shurobod$hex_id <- hex_grid_shurobod$hex_id[st_nearest_feature(points_shurobod, hex_grid_shurobod)]
+
+# 4) Pivot longer and create the event time variable (years relative to 1992, as in the main analysis)
+treatment_year <- 1992
+df_long_shurobod <- stack_df_shurobod %>%
+  pivot_longer(
+    cols          = matches("^(ndvi|temp|precip)_\\d{4}$"),
+    names_to      = c(".value", "year"),
+    names_pattern = "(.*)_(\\d{4})"
+  ) %>%
+  mutate(
+    year       = as.numeric(year),
+    post       = ifelse(year >= treatment_year, 1, 0),
+    event_time = year - treatment_year
+  ) %>%
+  as.data.table()
+
+# Create a lagged precipitation variable
+setorder(df_long_shurobod, pixel_id, year)
+df_long_shurobod[, precip_lag1 := shift(precip, 1), by = pixel_id]
+df_long_shurobod <- df_long_shurobod[!is.na(ndvi)]
+
+cat("Pixels by village pair and country:\n")
+print(table(stack_df_shurobod$village_pair, stack_df_shurobod$country))
+cat(sprintf("Hex clusters: %d\n", n_distinct(df_long_shurobod$hex_id)))
+```
+
+```{r, shurobod-entropy-balancing}
+# 1) Construct pixel-level pre-treatment characteristics
+pixel_shurobod <- df_long_shurobod[event_time < 0, {
+  t_bar <- mean(event_time)
+  .(avg_ndvi_pre = mean(ndvi),
+    sd_ndvi_pre  = sd(ndvi),
+    trend_pre    = sum((event_time - t_bar) * ndvi) / sum((event_time - t_bar)^2),
+    n_pre_obs    = .N)
+}, by = .(pixel_id, treated)]
+
+# Filter: require >= 3 pre-period NDVI observations
+pixel_shurobod <- as.data.frame(pixel_shurobod[n_pre_obs >= 3])
+
+# 2) Run entropy balancing (moments = 2)
+ebal_shurobod <- weightit(
+  treated ~ avg_ndvi_pre + sd_ndvi_pre + trend_pre,
+  data     = pixel_shurobod,
+  method   = "ebal",
+  moments  = 2,
+  estimand = "ATT"
+)
+
+cat(sprintf("Control ESS: %.0f of %d pixels\n",
+            ESS(ebal_shurobod$weights[pixel_shurobod$treated == 0]),
+            sum(pixel_shurobod$treated == 0)))
+
+# 3) Balance diagnostics
+bal.tab(ebal_shurobod, un = TRUE, thresholds = c(m = 0.1))
+
+# 4) Merge weights back to panel
+wt_shurobod <- data.table(
+  pixel_id    = pixel_shurobod$pixel_id,
+  ebal_weight = ebal_shurobod$weights
+)
+df_ebal_shurobod <- merge(df_long_shurobod, wt_shurobod, by = "pixel_id")
+```
+
+```{r, shurobod-did}
+# Headline estimate: pooled post indicator (event years 0-10), all pre-treatment years as baseline
+did_shurobod <- feols(
+  ndvi ~ post:treated +
+         precip + temp + precip_lag1 |
+         pixel_id + year^village_pair,
+  data    = df_ebal_shurobod[event_time <= 10],
+  weights = ~ebal_weight,
+  cluster = ~hex_id
+)
+summary(did_shurobod)
+```
+
+```{r, shurobod-es}
+# Event study with pixel and year x village-pair fixed effects
+es_shurobod <- feols(
+  ndvi ~ i(event_time, treated, ref = -1) +
+         precip + temp + precip_lag1 |
+         pixel_id + year^village_pair,
+  data    = df_ebal_shurobod,
+  weights = ~ebal_weight,
+  cluster = ~hex_id
+)
+summary(es_shurobod)
+
+# Joint Wald test on the pre-treatment interactions
+p_pre_shurobod <- wald(es_shurobod, keep = "event_time::-", print = FALSE)$p
+cat(sprintf("Shurobod joint pre-trend p-value: %.4f\n", p_pre_shurobod))
+```
+
+```{r, shurobod-series}
+# 1) Average coefficient and SE for event_time 0:10, using the full vcov
+b_shurobod   <- coef(es_shurobod)
+V_shurobod   <- vcov(es_shurobod)
+sel_shurobod <- names(b_shurobod)[str_detect(names(b_shurobod), "event_time::") &
+                  as.numeric(str_extract(names(b_shurobod), "-?\\d+")) %in% 0:10]
+w_shurobod   <- rep(1 / length(sel_shurobod), length(sel_shurobod)) # Equal weights (simple average)
+
+avg_est_shurobod <- mean(b_shurobod[sel_shurobod])
+avg_se_shurobod  <- as.numeric(sqrt(t(w_shurobod) %*% V_shurobod[sel_shurobod, sel_shurobod] %*% w_shurobod))
+
+cat(sprintf("Post-collapse event-study average (t = 0-10):  est = %.4f,  SE = %.4f\n",
+            avg_est_shurobod, avg_se_shurobod))
+
+# 2) Build the plotting series
+max_time <- 11
+ref_time <- -1
+
+data_shurobod <- broom::tidy(es_shurobod) %>%
+  filter(str_detect(term, "event_time::")) %>%
+  mutate(event_time = as.numeric(str_extract(term, "-?\\d+"))) %>%
+  filter(event_time <= max_time) %>%
+  transmute(
+    event_time,
+    estimate,
+    std.error,
+    ci_lower = estimate - 1.96 * std.error,
+    ci_upper = estimate + 1.96 * std.error,
+    group    = "Conflict"
+  ) %>%
+  bind_rows(tibble(event_time = ref_time, estimate = 0, std.error = 0,
+                   ci_lower = 0, ci_upper = 0, group = "Conflict")) %>%
+  arrange(event_time)
+
+y_range_shurobod <- range(c(data_shurobod$ci_lower, data_shurobod$ci_upper),
+                          na.rm = TRUE) + c(-0.005, 0.005)
+
+# 3) Plot
+plot_shurobod <- ggplot(data_shurobod,
+                        aes(x = event_time, y = estimate,
+                            color = group, fill = group)) +
+  layer_baseline(data_shurobod) +
+  reference_lines +
+  scale_x_continuous(breaks = seq(-5, max_time, by = 5)) +
+  scale_color_manual(values = c("Conflict" = "black")) +
+  scale_fill_manual(values  = c("Conflict" = "black")) +
+  coord_cartesian(xlim = c(-5, max_time),
+                  ylim = y_range_shurobod) +
+  labs(x = "Years to USSR Collapse", y = "Effect on Forest NDVI",
+       color = NULL, fill = NULL) +
+  es_theme() +
+  theme(legend.position = "none")
+
+plot_shurobod
+ggsave(here("figures", "shurobod_did.png"), plot_shurobod, width = 5, height = 5, dpi = 600)
+```
+
+```{r, record-time}
+end_time <- Sys.time()
+elapsed_time <- end_time - start_time
+print(elapsed_time)
+```
+
+```{r, session-info}
+# Provenance: R version, platform, and attached/loaded package versions for this run.
+sessionInfo()
+```

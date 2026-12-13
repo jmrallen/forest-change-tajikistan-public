@@ -1,0 +1,1696 @@
+---
+title: "Classification"
+author: "Jeremy Allen"
+date: "2025-12-04"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1 Setup
+
+```{r, libraries}
+# Load the packages used throughout the script.
+library(here) # For easier working directory navigation
+library(dplyr) # For data manipulation
+library(tidyr)
+library(blockCV) # For cross-validation
+library(colorspace) # For plotting
+library(terra) # For spatial data
+library(sf) # For vector data
+library(ranger) # For faster random forest
+library(parallel) # For parallel processing
+library(gdalUtilities) # For efficient raster reclassification
+library(scales) # For plotting performance metrics p1
+library(gstat)
+library(automap)
+library(ggplot2)
+```
+
+```{r, working-directory}
+# Set the working directory paths. wd is the GitHub repo root; wd_1 points to the assets and classification sub-folders on the external drive where the Zenodo files are unzipped
+wd <- here() # Root folder (GitHub)
+wd_1 <- "F:\\forest-change-tajikistan" # External drive root, set to where you unzip files from Zenodo
+```
+
+```{r, start-time}
+start_time <- Sys.time()
+```
+
+```{r, assets}
+# Load the spatial assets used for classification: AOI boundaries, training labels, and the feature raster stack
+
+# 1) Load AOI boundaries
+border <- terra::vect(here("assets", "TJK_AFG_border.gpkg")) # Load manually demarcated TJK-AFG border between the Yazghulom Valley and upper Wakhan Valley
+# Load country vectors
+afg <- vect(here("assets", "WB_AFG_ADM0.gpkg"))
+tjk <- vect(here("assets", "WB_TJK_ADM0.gpkg"))
+
+# 2) Load training labels
+# Read in the randomly sampled labels
+point_labels <- st_read(here("assets", "labels", "training_points.gpkg"))
+point_labels <- point_labels[!is.na(point_labels$lc_class), ]
+point_labels <- sf::st_transform(point_labels, "EPSG:32643")
+point_labels <- point_labels %>%
+  select(lc_class, geom)
+
+# Get the uncertainty label file names
+uncertainty_labels <- st_read(file.path(wd_1, "classification", "uncertainty", "uncertainty_samples.gpkg"))
+uncertainty_labels <- uncertainty_labels[!is.na(uncertainty_labels$lc_class), ]
+uncertainty_labels <- sf::st_transform(uncertainty_labels, "EPSG:32643")
+uncertainty_labels <- uncertainty_labels %>%
+  select(lc_class, geom)
+
+# Merge labels together
+combined_labels <- rbind(point_labels, uncertainty_labels)
+combined_labels$lc_class <- as.factor(combined_labels$lc_class) # Set land cover class as a factor
+
+# 3) Load training data raster
+raster_file <- list.files(file.path(wd_1, "assets"),
+                           pattern = "^stack\\.tif$",
+                           full.names = TRUE,
+                           recursive = TRUE) # Look in sub-directories
+
+# Create a raster from the file path
+raster_image <- terra::rast(raster_file)
+
+names(raster_image) <- c("KH9","KH9_asm","KH9_contrast","KH9_corr","KH9_var","KH9_idm",
+                "KH9_savg","KH9_svar","KH9_sent","KH9_ent","KH9_dvar","KH9_dent",
+                "KH9_imcorr1","SR_B1","SR_B2","SR_B3","SR_B4","SR_B5","SR_B7",
+                "ndvi","MSAVI","ndwi","ndbi","ndvi_mode","ndvi_max","ndvi_p75",
+                "DEM","slope")
+
+# 4) Human-readable labels for plots
+clean_labels <- c(
+  "KH9"          = "KH-9 Base",
+  "KH9_asm"      = "KH-9 Angular Second Moment",
+  "KH9_contrast" = "KH-9 Contrast",
+  "KH9_corr"     = "KH-9 Correlation",
+  "KH9_var"      = "KH-9 Variance",
+  "KH9_idm"      = "KH-9 Inverse Difference Moment",
+  "KH9_savg"     = "KH-9 Sum Average",
+  "KH9_svar"     = "KH-9 Sum Variance",
+  "KH9_sent"     = "KH-9 Sum Entropy",
+  "KH9_ent"      = "KH-9 Entropy",
+  "KH9_dvar"     = "KH-9 Difference Variance",
+  "KH9_dent"     = "KH-9 Difference Entropy",
+  "KH9_imcorr1"  = "KH-9 Info Measure of Correlation 1",
+  "SR_B1"        = "Landsat 5 Blue",
+  "SR_B2"        = "Landsat 5 Green",
+  "SR_B3"        = "Landsat 5 Red",
+  "SR_B4"        = "Landsat 5 NIR",
+  "SR_B5"        = "Landsat 5 SWIR",
+  "SR_B7"        = "Landsat 5 SWIR 2",
+  "ndvi"         = "NDVI",
+  "MSAVI"        = "MSAVI",
+  "ndwi"         = "NDWI",
+  "ndbi"         = "NDBI",
+  "ndvi_mode"    = "NDVI Mode",
+  "ndvi_max"     = "NDVI Max",
+  "ndvi_p75"     = "NDVI 75th Percentile",
+  "DEM"          = "Elevation (DEM)",
+  "slope"        = "Slope"
+)
+
+class_labels <- c("1" = "Barren", "2" = "Water", "3" = "Planted", 
+                  "4" = "Shadow", "5" = "Forest", "6" = "Field Edge", 
+                  "7" = "Built", "8" = "Ice")
+```
+
+# 2 Create border buffer study area
+
+```{r, country-buffer}
+# Create buffers with varying levels of country demarcation certainty from the World Bank dataset. The World Bank borders are not perfect, so we use the largest proportion of overlap to assign the chunks of the buffer around the manually demarcated border to either Tajikistan or Afghanistan
+
+# 1) Create border buffer
+border_dense <- terra::densify(border, interval = 1)
+buffer <- terra::buffer(border_dense, width = 10000) # Width in metres, i.e. 10km
+
+# 2) Create buffers within and without the extent of the border linestring 
+buffer_within <- terra::crop(buffer, ext(border_dense))
+buffer_without <- buffer - buffer_within
+
+# 3) Classify without buffers
+# Classify buffer_without by intersection with country vectors
+buffer_afg_without <- terra::intersect(buffer_without, afg)
+buffer_tjk_without <- terra::intersect(buffer_without, tjk)
+
+# Assign country names
+buffer_afg_without$country <- "Afghanistan"
+buffer_tjk_without$country <- "Tajikistan"
+
+# 4) Classify within-distant buffer
+# Identify areas within 500m of border as uncertain
+buffer_close <- terra::buffer(border_dense, width = 2000) # Width in metres, i.e. 2 km
+buffer_within_far <- buffer_within - buffer_close
+
+# Classify distant portions of the buffer within using WB vector datasets
+buffer_afg_within_far <- terra::intersect(buffer_within_far, afg)
+buffer_tjk_within_far <- terra::intersect(buffer_within_far, tjk)
+
+# Assign country names
+buffer_afg_within_far$country <- "Afghanistan"
+buffer_tjk_within_far$country <- "Tajikistan"
+```
+
+```{r, divide-buffer}
+# Calculate the proportional area between Tajikistan and Afghanistan for uncertain areas in the buffer
+
+# 1) Split the close buffer using the border
+buffer_close_ext <- terra::crop(buffer_close, ext(border))
+split_buffer_close <- terra::split(buffer_close_ext, border)
+
+# 2) Create areas data frame for all 4 polygons
+areas_df <- data.frame(
+  poly_id = 1:4,
+  afg_area = numeric(4),
+  tjk_area = numeric(4)
+)
+
+# 3) Calculate area for all 4 polygons
+for (i in 1:4) {
+  poly <- split_buffer_close[i]
+  
+  areas_df$afg_area[i] <- tryCatch(
+    expanse(terra::intersect(poly, afg), unit = "m"),
+    error = function(e) 0
+  )
+  
+  areas_df$tjk_area[i] <- tryCatch(
+    expanse(terra::intersect(poly, tjk), unit = "m"),
+    error = function(e) 0
+  )
+}
+
+# 4) Calculate proportions
+areas_df$afg_prop <- areas_df$afg_area / (areas_df$afg_area + areas_df$tjk_area)
+areas_df$tjk_prop <- areas_df$tjk_area / (areas_df$afg_area + areas_df$tjk_area)
+
+# 5) Assign country based on highest proportion
+split_buffer_close$country <- ifelse(
+  areas_df$afg_prop > areas_df$tjk_prop,
+  "Afghanistan",
+  "Tajikistan"
+)
+
+# 6) Extract by country
+buffer_close_afg <- split_buffer_close[split_buffer_close$country == "Afghanistan"]
+buffer_close_tjk <- split_buffer_close[split_buffer_close$country == "Tajikistan"]
+```
+
+```{r, write-AOI}
+# Write the merge buffer polygons
+
+# 1) Combine geometries by country
+buffer_afg_total <- rbind(buffer_close_afg, buffer_afg_within_far, buffer_afg_without)
+buffer_tjk_total <- rbind(buffer_close_tjk, buffer_tjk_within_far, buffer_tjk_without)
+
+# 2) Combine and dissolve by country field
+classified_buffer <- rbind(buffer_afg_total, buffer_tjk_total)
+classified_buffer <- aggregate(classified_buffer, by = 'country')
+
+# 3) Write assets
+tryCatch(
+  terra::writeVector(buffer, here("assets", "AOI.gpkg"), overwrite = FALSE),
+  error = function(e) message("AOI.gpkg already exists; skipping.")
+)
+tryCatch(
+  terra::writeVector(classified_buffer, here("assets", "border_buffer10km.gpkg"), overwrite = FALSE),
+  error = function(e) message("border_buffer10km.gpkg already exists; skipping.")
+)
+
+# 4) Read assets
+AOI <- sf::st_read(here("assets", "AOI.gpkg"))
+AOI <- st_transform(AOI, "EPSG:32643")
+```
+
+# 3 Create training data
+
+```{r, point-grid}
+# Create a grid of points for manual labelling
+
+# 1) Create a 2 km buffer around the border
+AOI_2km <- st_buffer(sf::st_as_sf(border), 2000) # sf::st_as_sf to address terra package
+
+grid_points <- st_make_grid(AOI_2km,
+                             cellsize = 500, # 500 m grid spacing
+                             what = "centers") # Get the centre point of each cell
+# 2) Convert to sf object
+grid_points_sf <- st_as_sf(data.frame(id = 1:length(grid_points)), 
+                           geometry = grid_points)
+
+# 3) Clip to AOI boundary (keep only points within the polygon) and assign a land cover class of 0
+AOI_points <- st_intersection(grid_points_sf, AOI_2km)
+AOI_points$lc_class <- 0 # Assign a land cover class
+
+# 4) Save the result
+tryCatch(
+      st_write(AOI_points, here("assets", "labels", "training_points.gpkg"), overwrite = FALSE),
+      error = function(e) message("training_points.gpkg already exists; skipping.")
+)
+```
+
+```{r, spatial-grid}
+# Clip the image mosaic to 1km^2 cells for computational efficiency
+
+# 1) Create a grid of 1km^2 cells for clipping
+grid_cells <- st_make_grid(AOI, 
+                           cellsize = 1000,  # 1 km
+                           what = "polygons")  # grid polygons
+grid_cells <- sf::st_intersection(grid_cells, AOI) # Mask to just the AOI
+grid_vect <- terra::vect(grid_cells)
+
+
+# 2) Write out the clipped and masked image tiles
+n <- nrow(grid_vect)
+out_dir <- file.path(wd_1, "assets", "KH9", "classification_tiles")
+expected_files <- paste0(out_dir, "/image_tile_", seq_len(n), ".tif") # Pre-generate all the expected file paths
+tiles_to_process <- which(!file.exists(expected_files)) # Check which files do not exist yet
+
+# Report how many tiles already exist, then write the remaining ones
+cat(sprintf("Found %d existing tiles. Processing %d missing tiles...\n",
+            n - length(tiles_to_process), length(tiles_to_process)))
+for (i in tiles_to_process) {
+  cat(sprintf("Writing cell %d / %d\r", i, n))
+  cell <- grid_cells[i]
+  cell_mask <- grid_vect[i]
+  image_crop <- terra::crop(raster_image, cell)
+  image_mask <- terra::mask(image_crop, cell_mask)
+  terra::writeRaster(image_mask, expected_files[i], overwrite = FALSE)
+  rm(image_crop, image_mask)
+  if (i %% 100 == 0) gc() # Clean memory every 100 runs
+}
+```
+
+# 4 Train
+
+```{r, extract-label-values}
+# Extract the label values for all feature image stacks
+
+# 1) Extract points from feature stack
+if (!file.exists(here("assets", "extracted_point.rds"))) {
+  extracted_point <- terra::extract(raster_image, combined_labels, cells = TRUE, na.rm = TRUE, bind = TRUE, xy = TRUE)
+  saveRDS(extracted_point, here("assets", "extracted_point.rds"))
+} else {
+  extracted_point <- readRDS(here("assets", "extracted_point.rds"))
+}
+extracted_point$source_type <- "point"  # Track source
+names(extracted_point)[names(extracted_point) == "lc_class"] <- "landcover" # Rename the lc_class field to landcover
+extracted_point$id <- NULL
+point_data <- as.data.frame(extracted_point)
+
+# 2) Set the training data
+training_data <- point_data # Currently only point-based labels are used
+
+# 3) Remove any rows with NA values
+training_data <- na.omit(training_data)
+```
+
+```{r, empirical-variogram}
+# Fit an empirical variogram per class to check spatial autocorrelation and estimate a sensible block size for cross-validation
+
+# 1) Identify the unique classes in your training data
+training_sf <- st_as_sf(training_data, coords = c("x", "y"), crs = crs(raster_image))
+classes <- unique(training_sf$landcover)
+
+# 2) Loop through each class with a custom bin size and cutoff
+vario_results <- lapply(classes, function(cls) {
+  binary_sf <- training_sf %>%
+    mutate(indicator = ifelse(landcover == cls, 1, 0))
+  
+  # Set bin size (width) and cutoff
+  fit_vario <- autofitVariogram(indicator ~ 1, 
+                                input_data = as(binary_sf, "Spatial"),
+                                cutoff = 10000, 
+                                width = 500)
+  
+  emp_data <- fit_vario$exp_var
+  emp_data$class <- as.character(cls)
+  line_data <- variogramLine(fit_vario$var_model, maxdist = max(emp_data$dist))
+  line_data$class <- as.character(cls)
+  class_range <- fit_vario$var_model$range[2] 
+  list(emp = emp_data, line = line_data, range = class_range, name = cls)
+})
+
+# 3) Extract ranges and calculate the median spatial range across classes
+all_ranges <- sapply(vario_results, `[[`, "range")
+median_range <- median(all_ranges, na.rm = TRUE)
+
+for (res in vario_results) {
+  cat("Class:", res$name, "- Spatial Range:", round(res$range, 2), "m\n")
+}
+cat("Median spatial range:", round(median_range, 2), "m\n\n")
+
+# 4) Combine results and plot the variograms
+# Define the plotting colours (named by the exact same class numbers)
+class_colours <- c("1" = "grey",            # Barren
+                  "2" = "darkblue",        # Water
+                  "3" = "#D4AF37",         # Planted (mustard yellow)
+                  "4" = "black",           # Shadow
+                  "5" = "darkgreen",           # Forest
+                  "6" = "darkcyan",        # Field Edge (teal green)
+                  "7" = "red",             # Built
+                  "8" = "lightblue")       # Ice
+
+emp_combined <- bind_rows(lapply(vario_results, `[[`, "emp"))
+line_combined <- bind_rows(lapply(vario_results, `[[`, "line"))
+
+classification_variogram_plot <- ggplot() +
+    # Use as.character(class) to ensure it maps discretely to our named vectors
+    geom_point(data = emp_combined, aes(x = dist, y = gamma, colour = as.character(class)), alpha = 0.5) +
+    geom_line(data = line_combined, aes(x = dist, y = gamma, colour = as.character(class)), linewidth = 1) +
+    geom_vline(xintercept = median_range, linetype = "dashed", colour = "black", alpha = 0.7) +
+    annotate(
+      "text",
+      x = median_range,
+      y = max(emp_combined$gamma, na.rm = TRUE) * 0.95,
+      label = paste0("Median range = ", round(median_range), " m"),
+      hjust = -0.05,
+      vjust = 1,
+      size = 4
+    ) +
+    # Apply the labels and colours defined above
+    scale_colour_manual(
+      values = class_colours,
+      labels = class_labels
+    ) +
+    theme_minimal() +
+    labs(
+      x = "Distance (metres)",
+      y = "Semivariance",
+      colour = "Landcover Class"
+    )
+
+ggsave(here("figures", "classification_variogram.png"), classification_variogram_plot, width = 8, height = 6, dpi = 600)
+```
+
+
+```{r, create-folds}
+# Assign spatial cross-validation folds to the training data using block clustering
+
+# 1) Extract the centroids from the labels
+training_centroids <- terra::vect(training_data, geom=c("x", "y"), crs="EPSG:32642") # Use XY values to get coordinates of sampled points
+
+# 2) Perform clustering on the centroid coordinates
+set.seed(123) # For reproducibility
+spatial_folds <- cv_spatial(
+  x = training_centroids, # or labels
+  size = 5000,            # Block size in metres, i.e. 5 km
+  k = 10, # The number of spatial folds for cross validation, 10 folds offers a balance between bias and variance
+  selection = "random"
+)
+spatial_folds_plot <- cv_plot(spatial_folds)
+ggsave(here("figures", "spatial_folds_plot.png"), spatial_folds_plot, width = 6, height = 6, dpi = 600)
+
+# 3) Extract fold ids and add to training data
+training_data$spatial_fold <- spatial_folds$folds_ids
+```
+
+```{r, visualise-folds}
+# Plot the spatial folds to visually check their distribution across the study area
+fold_plot_df <- data.frame(
+  x = training_data[, "x"],
+  y = training_data[, "y"],
+  Fold = factor(training_data$spatial_fold)
+)
+
+fold_plot <- ggplot(fold_plot_df, aes(x, y, colour = Fold)) +
+  geom_point(size = 2) +
+  scale_colour_brewer(palette = "Paired") +
+  theme_minimal() +
+  labs(title = "Spatial Block Cross-Validation Folds")
+plot(fold_plot)
+```
+
+```{r, train-oos-forest}
+# 1) Define hyperparameters to test
+param_grid <- expand.grid(
+  mtry = c(7, 9, 12, 15),
+  num.trees = c(300, 500, 700),
+  min.node.size = c(1, 5, 10)
+)
+
+# 2) Train models using different hyperparameter combinations with spatial cross-validation
+best_f1 <- 0  # Track the best F1 score seen so far, used to select the best hyperparameters
+best_params <- NULL
+k <- length(unique(training_data$spatial_fold)) # Set k to be the number of spatial folds
+
+# Outer loop: for each hyperparameter combination
+for(i in 1:nrow(param_grid)) {
+  fold_f1_scores <- numeric(k) # Track F1 rather than plain accuracy, since few forest pixels relative to other classes makes accuracy alone misleading
+
+  # Inner loop: run spatial cross-validation for each fold
+  for(fold in 1:k) {
+    train_set <- training_data[training_data$spatial_fold != fold, ]
+    test_set <- training_data[training_data$spatial_fold == fold, ]
+    
+    # Train with the current hyper-parameter combination
+    set.seed(123)
+    rf_model <- ranger(
+      dependent.variable.name = "landcover",
+      data = train_set[, !names(train_set) %in% c("cell", "x", "y", "source_type", "spatial_fold")],
+      num.trees = param_grid$num.trees[i],
+      mtry = param_grid$mtry[i],
+      min.node.size = param_grid$min.node.size[i],
+      importance = "impurity",
+      probability = FALSE,
+      num.threads = parallel::detectCores(),
+      classification = TRUE
+    )
+    
+    predictions <- predict(rf_model, data = test_set)$predictions
+    
+    # Calculate class 5 specific metrics
+    true_class5 <- test_set$landcover == 5
+    pred_class5 <- predictions == 5
+    
+    # True Positives, False Positives, False Negatives
+    tp <- sum(true_class5 & pred_class5)
+    fp <- sum(!true_class5 & pred_class5)
+    fn <- sum(true_class5 & !pred_class5)
+    
+    # Calculate precision and recall for class 5
+    precision <- ifelse(tp + fp > 0, tp / (tp + fp), 0)
+    recall <- ifelse(tp + fn > 0, tp / (tp + fn), 0)
+    
+    # F1 score for class 5
+    fold_f1_scores[fold] <- ifelse(precision + recall > 0, 
+                                   2 * (precision * recall) / (precision + recall), 
+                                   0)
+  }
+  
+  # Average F1 score across all spatial folds for this hyperparameter combo
+  mean_f1 <- mean(fold_f1_scores)
+  
+  cat("Params: mtry =", param_grid$mtry[i], 
+      ", num.trees =", param_grid$num.trees[i],
+      ", min.node.size =", param_grid$min.node.size[i],
+      "- Mean CV F1 (class 5):", round(mean_f1, 4), "\n")
+  
+  # Track best hyperparameters
+  if(mean_f1 > best_f1) {
+    best_f1 <- mean_f1
+    best_params <- param_grid[i, ]
+  }
+}
+
+print(best_params)
+print(paste("Best F1 score (class 5):", round(best_f1, 4)))
+
+# 3) Train final model on ALL training data with best hyperparameters
+set.seed(123)
+final_model <- ranger(
+  dependent.variable.name = "landcover",
+  data = training_data[, !names(training_data) %in% c("cell", "x", "y", "source_type", "spatial_fold")],
+  num.trees = best_params$num.trees,
+  num.threads = detectCores() - 1,
+  mtry = best_params$mtry,
+  min.node.size = best_params$min.node.size,
+  importance = "impurity",
+  probability = TRUE,
+  classification = TRUE
+)
+```
+
+# 5 Estimate uncertainty
+
+```{r, uncertainty-configure}
+# Define the output path for the uncertainty samples and check whether it already exists
+
+sample_out_path <- file.path(wd_1, "classification", "uncertainty", "uncertainty_samples.gpkg")
+samples_exist <- file.exists(sample_out_path)
+
+if (samples_exist) {
+
+  message("Samples already exist at: ", sample_out_path)
+  message("Skipping 14,000-sample generation entirely.")
+
+} else {
+
+  message("Samples not found. Starting generation process...")
+
+  # 1) List classification tiles and define the landcover class schema
+  classification_tiles <- list.files(file.path(wd_1, "assets", "KH9", "classification_tiles"), full.names = TRUE)
+
+  # Landcover classes
+  # 1 = Barren, 2 = Water, 3 = Planted, 4 = Shadow,
+  # 5 = Forest, 6 = Field edge, 7 = Built, 8 = Ice
+  landcover_classes <- c(1, 2, 3, 4, 5, 6, 7, 8)
+  n_classes         <- 8
+  max_entropy       <- log(n_classes)
+  min_uncertainty   <- 0.4 * max_entropy      # ~40% of max
+
+  # Column order from model
+  class_order    <- final_model$forest$class.values
+  forest_col_idx <- which(class_order == 5)
+
+  cat("Max entropy (8 classes):    ", round(max_entropy, 4),   "\n")
+  cat("Min uncertainty floor:       ", round(min_uncertainty, 4), "\n")
+  cat("class.values order:          ", class_order,             "\n")
+  cat("Forest (class 5) at column: ", forest_col_idx,           "\n")
+
+  # 2) Define paths and sampling parameters
+  uncertainty_dir <- file.path(wd_1, "classification", "uncertainty", "uncertainty_tiles")
+  mosaic_path     <- file.path(wd_1, "classification", "uncertainty", "uncertainty_mosaic.tif")
+
+  n_sample_points  <- 14000 # New sample points to draw
+  uncertainty_pctl <- 0.75  # Draw from pixels above this entropy percentile
+  min_dist_m       <- 100   # Minimum spacing between samples (matches tile cellsize)
+  chunk_size       <- 500   # Rows per processing chunk in terra::predict
+  n_threads        <- detectCores() - 1
+
+  if (!dir.exists(uncertainty_dir)) dir.create(uncertainty_dir, recursive = TRUE)
+
+  # 3) Verify the model and feature set line up with what's expected downstream
+  # Verify model is a probability forest
+  stopifnot(
+    "final_model must be trained with probability = TRUE" =
+      final_model$forest$treetype == "Probability estimation"
+  )
+
+  # Feature names (must match training exclusions exactly)
+  exclude_cols  <- c("cell", "x", "y", "source_type", "spatial_fold")
+  train_cols    <- !names(training_data) %in% exclude_cols
+  feature_names <- names(training_data)[train_cols & names(training_data) != "landcover"]
+
+  # Band mapping
+  sample_tile <- terra::rast(classification_tiles[[1]])
+  band_name_mapping_pred <- setNames(feature_names, names(sample_tile))
+
+  cat("Feature count: ", length(feature_names), "\n")
+
+  # Sanity check: features present in band mapping
+  missing_bands <- setdiff(feature_names, unname(band_name_mapping_pred))
+  if (length(missing_bands) > 0) {
+    warning("Features in training_data but NOT in band_name_mapping_pred:\n",
+            paste(missing_bands, collapse = ", "), "\n",
+            "These will cause a predict() error in the tile loop.")
+  } else {
+    cat("Band mapping check passed — all features present.\n")
+  }
+}
+```
+
+```{r, uncertainty-predict-entropy}
+# Predict per-pixel classification entropy for every tile, as a proxy for how uncertain the model is
+
+stopifnot("Run the `uncertainty-configure` chunk first." = exists("samples_exist"))
+
+if (samples_exist) {
+
+  message("Samples already exist. Skipping entropy prediction.")
+
+} else {
+
+  # 1) Set the thread count and chunk size used by terra::predict (same pattern as classification)
+  final_model$num.threads <- detectCores() - 1
+  n_threads  <- final_model$num.threads
+  n          <- length(classification_tiles)
+  chunk_size <- 500
+
+  # 2) Define the entropy prediction function; num.threads is inherited from the model object, not passed explicitly
+  pred_fun_entropy <- function(model, ...) {
+    class_order <- c(1, 4, 3, 2, 5, 6, 7, 8)   # final_model$forest$class.values
+    preds       <- predict(model, ...)$predictions
+    colnames(preds) <- as.character(class_order)
+    preds <- preds / rowSums(preds)
+    p     <- pmax(preds, 1e-10)
+    -rowSums(p * log(p))
+  }
+
+  cat("  Threads:", n_threads, "| Tiles:", n, "| Chunk size:", chunk_size, "\n\n")
+
+  # 3) Loop over tiles, predicting entropy for any not already processed
+  for (tile in seq_along(classification_tiles)) {
+
+    cat("\n=== Processing tile", tile, "/", n, "===\n")
+    input_path  <- classification_tiles[tile]
+    output_path <- file.path(uncertainty_dir,
+                             paste0("tile_", tile, "_uncertainty.tif"))
+
+    if (!file.exists(input_path)) {
+      cat("  ERROR: Input file not found:", input_path, "\n\n")
+      next
+    }
+    if (file.exists(output_path)) {
+      cat("  Already processed. Skipping.\n\n")
+      next
+    }
+
+    cat("  Output file:", basename(output_path), "\n")
+
+    if (!dir.exists(uncertainty_dir)) {
+      dir.create(uncertainty_dir, recursive = TRUE)
+    }
+
+    tile_start_time <- Sys.time()
+    tryCatch({
+
+      cat("  Loading raster...\n")
+      raster_data <- rast(input_path)
+      names(raster_data) <- band_name_mapping_pred[names(raster_data)]
+      raster_data <- raster_data[[feature_names]]
+      cat("  Raster size:", nrow(raster_data), "x", ncol(raster_data), "\n")
+      cat("  Processing in", ceiling(nrow(raster_data) / chunk_size),
+          "chunks with", n_threads, "cores...\n")
+
+      predict(
+        raster_data,
+        final_model,
+        fun      = pred_fun_entropy,
+        filename = output_path,
+        wopt     = list(
+          datatype = "FLT4S",
+          gdal     = c("COMPRESS=NONE", "BIGTIFF=YES", "TILED=YES"),
+          memfrac  = 0.5,
+          steps    = ceiling(nrow(raster_data) / chunk_size)
+        ),
+        cpkgs = "ranger"
+      )
+
+      if (tile %% 100 == 0) {
+        rm(raster_data)
+        gc(verbose = FALSE)
+        cat("  Memory cleanup at tile", tile, "\n")
+      }
+
+      tile_end_time     <- Sys.time()
+      tile_elapsed_time <- tile_end_time - tile_start_time
+      cat("  Complete!\n\n")
+      cat("  Processing time:", format(tile_elapsed_time, digits = 2), "\n\n")
+
+    }, error = function(e) {
+      tile_end_time     <- Sys.time()
+      tile_elapsed_time <- tile_end_time - tile_start_time
+      cat("  ERROR:", conditionMessage(e), "\n\n")
+      cat("  Time before error:", format(tile_elapsed_time, digits = 2), "\n\n")
+    })
+  }
+}
+```
+
+```{r, uncertainty-mosaic}
+# Build a single mosaic raster from the per-tile entropy predictions.
+
+stopifnot("Run the `uncertainty-configure` chunk first." = exists("samples_exist"))
+
+if (samples_exist) {
+
+  message("Samples already exist. Skipping uncertainty mosaic.")
+
+} else {
+
+  # 1) List and sort the uncertainty tiles
+  uncertainty_tiles <- list.files(uncertainty_dir,
+                                  pattern = "_uncertainty\\.tif$",
+                                  full.names = TRUE)
+
+  # Sort numerically (avoids tile_10 before tile_2)
+  tile_indices      <- as.integer(
+    gsub(".*tile_(\\d+)_uncertainty\\.tif$", "\\1", uncertainty_tiles)
+  )
+  uncertainty_tiles <- uncertainty_tiles[order(tile_indices)]
+
+  cat("  Found", length(uncertainty_tiles), "uncertainty tiles\n")
+  stopifnot("No uncertainty tiles found — check Step 1" =
+              length(uncertainty_tiles) > 0)
+
+  # 2) Build a virtual mosaic (no data copy), then materialise it to disk
+  vrt_path   <- file.path(uncertainty_dir, "uncertainty_mosaic.vrt")
+  vrt(uncertainty_tiles, filename = vrt_path, overwrite = TRUE)
+  vrt_raster <- rast(vrt_path)
+
+  cat("  Writing mosaic raster...\n")
+  writeRaster(
+    vrt_raster,
+    filename  = mosaic_path,
+    datatype  = "FLT4S",
+    gdal      = c("COMPRESS=DEFLATE", "BIGTIFF=YES", "TILED=YES",
+                  "PREDICTOR=2", "BLOCKXSIZE=512", "BLOCKYSIZE=512"),
+    overwrite = TRUE
+  )
+
+  cat("  Mosaic written:", mosaic_path, "\n")
+  cat("  Extent:", as.character(ext(vrt_raster)), "\n")
+  cat("  CRS:   ", crs(vrt_raster, describe = TRUE)$name, "\n")
+}
+```
+
+```{r, uncertainty-sample-points}
+# Draw a spatially stratified, entropy-weighted sample of points from the high-uncertainty pixels, then thin them to a minimum spacing.
+
+stopifnot("Run the `uncertainty-configure` chunk first." = exists("samples_exist"))
+
+if (samples_exist) {
+
+  message("Samples already exist. Skipping sample point generation.")
+
+} else {
+
+  # 1) Estimate the entropy distribution from a pixel sample and set a sampling threshold
+  uncertainty_mosaic <- rast(mosaic_path)
+
+  quant_sample <- spatSample(
+    uncertainty_mosaic,
+    size   = 200000,
+    method = "random",
+    na.rm  = TRUE,
+    as.df  = TRUE
+  )[[1]]
+
+  cat("  Entropy quantiles:\n")
+  print(round(quantile(quant_sample,
+                       probs = c(0.25, 0.5, 0.75, 0.9, 0.95, 1.0),
+                       na.rm = TRUE), 4))
+  cat("  Max possible entropy (7 classes):", round(max_entropy, 4), "\n")
+
+  threshold <- max(
+    quantile(quant_sample, probs = uncertainty_pctl, na.rm = TRUE),
+    min_uncertainty
+  )
+  cat("  Sampling threshold:", round(threshold, 4),
+      sprintf("(%.0f%% of max entropy)\n", 100 * threshold / max_entropy))
+
+  # 2) Mask to high-uncertainty pixels, falling back to a lower threshold if too few remain
+  high_unc <- ifel(uncertainty_mosaic >= threshold, uncertainty_mosaic, NA)
+
+  n_valid <- global(
+    ifel(!is.na(high_unc), 1L, NA),
+    fun   = "sum",
+    na.rm = TRUE
+  )$sum
+  cat("  High-uncertainty pixels:", formatC(n_valid, format = "d", big.mark = ","), "\n")
+
+  if (n_valid < n_sample_points) {
+    warning("Fewer high-uncertainty pixels (", n_valid, ") than requested samples (",
+            n_sample_points, "). Lowering threshold to 50th percentile.")
+    threshold <- quantile(quant_sample, probs = 0.5, na.rm = TRUE)
+    high_unc  <- ifel(uncertainty_mosaic >= threshold, uncertainty_mosaic, NA)
+  }
+
+  # 3) Draw a large random candidate pool of points, weighted towards high entropy
+  oversample_factor <- 3
+  target_points <- n_sample_points * oversample_factor
+  random_pool_size <- target_points * 20 # Pull a large initial random pool
+
+  cat("  Drawing a large random pool of", random_pool_size, "candidate points...\n")
+
+  candidate_pool <- spatSample(
+    high_unc,
+    size   = random_pool_size,
+    method = "random",
+    na.rm  = TRUE,
+    xy     = TRUE,       # Extract X and Y coordinates
+    values = TRUE        # Extract the raster value
+  )
+
+  # Clean the data frame and rename columns
+  candidate_df <- as.data.frame(candidate_pool)
+  colnames(candidate_df) <- c("x", "y", "entropy")
+
+  # The actual pool size can come back smaller than requested if terra returns fewer cells than asked for
+  actual_pool_size <- nrow(candidate_df)
+  cat("  Actual candidate pool size:", actual_pool_size, "\n")
+
+  if (actual_pool_size < target_points) {
+    stop("Error: R returned fewer candidate points than your final target size. Increase 'random_pool_size' multiplier.")
+  }
+
+  # Extract values to use as weights, with no NAs or negative weights
+  entropy_weights <- candidate_df$entropy
+  entropy_weights[is.na(entropy_weights)] <- 0
+  entropy_weights[entropy_weights < 0] <- 0
+
+  # 4) Weighted subsample down to the oversampled target size
+  weighted_indices <- sample(
+    x       = 1:actual_pool_size,
+    size    = target_points,
+    prob    = entropy_weights,
+    replace = FALSE
+  )
+
+  final_points_df <- candidate_df[weighted_indices, ]
+
+  # Convert the final points back into a spatial SpatVector
+  sample_pts <- vect(
+    final_points_df,
+    geom = c("x", "y"),       # Set columns with coordinates
+    crs  = crs(high_unc)      # Use projection UTM zone 43N
+  )
+
+  cat("  Successfully generated", nrow(sample_pts), "weighted candidate points.\n")
+
+  # 5) Apply a minimum spacing filter so points aren't clustered together, prioritising the highest-entropy points when thinning
+  cat("  Applying", min_dist_m, "m minimum spacing filter...\n")
+
+  sample_sf <- st_as_sf(sample_pts) %>%
+    arrange(desc(entropy))
+
+  coords <- st_coordinates(sample_sf)
+  keep   <- logical(nrow(sample_sf))
+  keep[1] <- TRUE
+
+  for (i in seq(2, nrow(sample_sf))) {
+    kept_xy <- coords[keep, , drop = FALSE]
+    dists   <- sqrt(rowSums(
+      (kept_xy - matrix(coords[i, ], nrow = sum(keep), ncol = 2, byrow = TRUE))^2
+    ))
+    if (all(dists >= min_dist_m)) keep[i] <- TRUE
+    if (sum(keep) >= n_sample_points) break
+  }
+
+  sample_filtered <- sample_sf[keep, ]
+  cat("  Points after spacing filter:", nrow(sample_filtered),
+      "/ target:", n_sample_points, "\n")
+
+  # 6) Assign spatial folds matching the original CV block size, and add an empty land cover column for manual labelling
+  new_folds <- cv_spatial(
+    x         = terra::vect(sample_filtered),
+    size      = 1000,
+    k         = length(unique(training_data$spatial_fold)),
+    selection = "random",
+    report    = FALSE
+  )
+  sample_filtered$spatial_fold <- new_folds$folds_ids
+  sample_filtered$lc_class <- NA_real_
+
+  # Diagnostics
+  cat("\n  Entropy summary of final sample points:\n")
+  print(summary(sample_filtered$entropy))
+
+  cat("\n  Points per spatial fold:\n")
+  print(table(sample_filtered$spatial_fold))
+
+  cat(sprintf("\n  Coverage: %.1f%% of target (%d / %d points)\n",
+              100 * nrow(sample_filtered) / n_sample_points,
+              nrow(sample_filtered), n_sample_points))
+}
+```
+
+```{r, uncertainty-write}
+# Write the final uncertainty sample points to disk for manual labelling in GIS.
+
+stopifnot("Run the `uncertainty-configure` chunk first." = exists("samples_exist"))
+
+if (samples_exist) {
+
+  message("Samples already exist at: ", sample_out_path)
+  message("Not overwriting.")
+
+} else {
+
+  st_write(sample_filtered, sample_out_path, delete_dsn = TRUE)
+  cat("  Samples written to:", sample_out_path, "\n")
+}
+```
+
+# 6 Predict
+
+```{r, predict}
+# Classify every image tile with the trained model, skipping any tile that's already been done.
+
+# 1) List input image IDs
+classification_tiles <- list.files(file.path(wd_1, "assets", "KH9", "classification_tiles"), full.names = TRUE, recursive = FALSE)
+
+# Configuration
+output_dir <- file.path(file.path(wd_1, "classification", "predicted_tiles"))
+
+# Create output directory
+if (!dir.exists(output_dir)) {
+  dir.create(output_dir, recursive = TRUE)
+}
+
+# 2) Identify the tiles to be processed
+expected_outputs <- file.path(
+  output_dir, 
+  gsub("image_tile_(\\d+)\\.tif$", "tile_\\1_classified.tif", basename(classification_tiles))
+)
+
+# Keep only the input paths where the expected output DOES NOT exist
+tiles_to_process <- classification_tiles[!file.exists(expected_outputs)]
+
+n_total <- length(classification_tiles)
+n_todo  <- length(tiles_to_process)
+
+cat("\nFound", n_total, "total tiles. Processing", n_todo, "remaining tiles.\n\n")
+
+# If complete, exit here
+if (n_todo == 0) {
+  message("All tiles have already been classified. Exiting.")
+} else {
+
+  # Processing configuration
+  final_model$num.threads <- detectCores() - 1 
+  n_threads <- final_model$num.threads
+  chunk_size <- 500
+  
+  # 3) Loop over the tiles to be processed
+  for (i in seq_along(tiles_to_process)) {
+    
+    input_path <- tiles_to_process[i]
+    
+    # Generate the output path
+    output_path <- file.path(
+      output_dir, 
+      gsub("image_tile_(\\d+)\\.tif$", "tile_\\1_classified.tif", basename(input_path))
+    )
+    
+    cat("\n=== Processing remaining tile", i, "/", n_todo, "===\n")
+    cat("  Input file: ", basename(input_path), "\n")
+    cat("  Output file:", basename(output_path), "\n")
+    
+    # Start predicting
+    tile_start_time <- Sys.time()
+    tryCatch({
+
+      # Load raster
+      cat("  Loading raster...\n")
+      raster_data <- rast(input_path)
+      cat("  Raster size:", nrow(raster_data), "x", ncol(raster_data), "\n")
+      cat("  Processing in", ceiling(nrow(raster_data) / chunk_size), "chunks with", n_threads, "cores...\n")
+
+      # Define prediction function that loads ranger in each worker
+      pred_fun <- function(model, ...) {
+        p <- predict(model, ..., num.threads = n_threads)$predictions
+        as.integer(colnames(p))[max.col(p, ties.method = "first")]
+      }
+
+      # Predict with parallel processing
+      predict(raster_data,
+              final_model,
+              fun = pred_fun,
+              filename = output_path,
+              wopt = list(
+                datatype = "INT1U",
+                gdal = c("COMPRESS=NONE", "BIGTIFF=YES", "TILED=YES"),
+                memfrac = 0.5,
+                steps = ceiling(nrow(raster_data) / chunk_size)
+              ),
+              cpkgs = "ranger")
+
+      # Force garbage collection every 50 tiles
+      if (i %% 50 == 0) {
+        rm(raster_data)
+        gc(verbose = FALSE)
+        cat("  Memory cleanup at tile", i, "\n")
+      }
+
+      tile_end_time <- Sys.time()
+      tile_elapsed_time <- tile_end_time - tile_start_time
+
+      cat("  Complete!\n")
+      cat("  Processing time:", format(tile_elapsed_time, digits = 2), "\n")
+
+    }, error = function(e) {
+      tile_end_time <- Sys.time()
+      tile_elapsed_time <- tile_end_time - tile_start_time
+      cat("  ERROR:", conditionMessage(e), "\n")
+      cat("  Time before error:", format(tile_elapsed_time, digits = 2), "\n")
+    })
+  }
+}
+```
+
+```{r, reclassify}
+# Reclassify areas predicted to be forest (land cover class 5) to 1, else 0
+
+# 1) Set paths
+predicted_tiles <- list.files(output_dir, full.names = TRUE)
+mosaic_dir <- file.path(wd_1, "classification", "predicted_mosaic")
+mosaic_path <- file.path(mosaic_dir, "predicted_mosaic.tif")
+binary_path <- file.path(mosaic_dir, "predicted_binary.tif")
+
+if (file.exists(binary_path)) {
+  
+  message("Final binary mosaic already exists at: ", binary_path)
+  message("Skipping mosaicking and reclassification.")
+  
+} else {
+
+  # 2) Mosaic rasters and write to disk
+  gdalbuildvrt(gdalfile = predicted_tiles, output.vrt = file.path(mosaic_dir, "predicted_mosaic.vrt")) # Create virtual raster from classified tiles
+  gdal_translate(file.path(mosaic_dir, "predicted_mosaic.vrt"), mosaic_path, co = c("COMPRESS=LZW", "BIGTIFF=YES")) # Write .vrt as a .tif
+  
+  # 3) Reclassify forest to a binary raster
+  predicted_mosaic <- terra::rast(file.path(mosaic_dir, "predicted_mosaic.tif"))
+  binary <- predicted_mosaic == 5
+  
+  # 4) Mask out rebate noise
+  classification_mask <- terra::vect(file.path(wd, "assets", "AOI.gpkg"))
+  binary_masked <- mask(binary, classification_mask, inverse = TRUE) # Mask out areas inside the polygon mask
+  
+  # 5) Write to disk
+  writeRaster(
+    binary_masked,
+    file.path(binary_path),
+    overwrite = FALSE,
+    wopt = list(
+      datatype = "INT1U",
+      gdal = c("COMPRESS=LZW", "BIGTIFF=YES")
+    )
+  )
+}
+```
+
+# 7 Evaluate
+
+## 7.1 K-1 folds cross-validation
+
+```{r, evaluate-accuracy}
+# Estimate the accuracy of the model with the best set of hyperparameters
+
+# 1) Collect predictions using the best performing model
+
+# Store all predictions and true labels across all folds
+all_predictions <- vector("list", k)
+all_true_labels <- vector("list", k)
+
+for(fold in 1:k) {
+  train_set <- training_data[training_data$spatial_fold != fold, ]
+  test_set <- training_data[training_data$spatial_fold == fold, ]
+  
+  # Train model with best parameters
+  set.seed(123)
+  cv_model <- ranger(
+    dependent.variable.name = "landcover",
+    data = train_set[, !names(train_set) %in% c("cell", "x", "y", "source_type", "spatial_fold")],
+    num.trees = best_params$num.trees,
+    mtry = best_params$mtry,
+    min.node.size = best_params$min.node.size,
+    importance = "impurity",
+    probability = FALSE,
+    num.threads = parallel::detectCores(),
+    classification = TRUE,
+    case.weights = ifelse(train_set$landcover == 5, 1, 1)
+  )
+
+  # Get predictions
+  predictions <- predict(cv_model, data = test_set)$predictions
+  
+  all_predictions[[fold]] <- predictions
+  all_true_labels[[fold]] <- test_set$landcover
+}
+
+# Combine all folds
+cv_predictions <- unlist(all_predictions)
+cv_true <- unlist(all_true_labels)
+
+# 2) Evaluate for class 5 specifically (forest)
+
+# Binary classification: Class 5 vs. Not Class 5
+true_class5 <- cv_true == 5
+pred_class5 <- cv_predictions == 5
+
+# Confusion matrix components for Class 5
+tp <- sum(true_class5 & pred_class5)   # True Positives
+fp <- sum(!true_class5 & pred_class5)  # False Positives
+fn <- sum(true_class5 & !pred_class5)  # False Negatives
+tn <- sum(!true_class5 & !pred_class5) # True Negatives
+
+# Total samples
+support_class5 <- sum(true_class5)
+total_samples <- length(cv_true)
+
+# 3) Calculate metrics
+
+# Producer's Accuracy (Recall/Sensitivity)
+PA <- tp / (tp + fn)
+
+# User's Accuracy (Precision)
+UA <- tp / (tp + fp)
+
+# F1 Score = 2 * (Precision * Recall) / (Precision + Recall)
+F1 <- 2 * (UA * PA) / (UA + PA)
+
+# IoU (Intersection over Union / Jaccard Index) 
+IoU <- tp / (tp + fp + fn)
+
+# Specificity = TN / (TN + FP)
+Specificity <- tn / (tn + fp)
+
+# Overall Accuracy
+OA <- (tp + tn) / (tp + tn + fp + fn) # total_samples
+
+# 4) Confusion matrix
+
+conf_matrix_class5 <- matrix(
+  c(tp, fn, fp, tn),
+  nrow = 2,
+  byrow = TRUE,
+  dimnames = list(
+    Reference = c("Class 5", "Not Class 5"),
+    Predicted = c("Class 5", "Not Class 5")
+  )
+)
+
+
+# 5) Print results
+
+cat("=== Confusion matrix (Class 5 vs Others) ===\n")
+print(conf_matrix_class5)
+
+cat("\n=== Class 5 metrics ===\n")
+cat(sprintf("Producer's Accuracy (Recall):    %.2f%% (%d/%d)\n", 
+            PA * 100, tp, tp + fn))
+cat(sprintf("User's Accuracy (Precision):     %.2f%% (%d/%d)\n", 
+            UA * 100, tp, tp + fp))
+cat(sprintf("F1 Score:                         %.4f\n", F1))
+cat(sprintf("IoU (Jaccard Index):              %.4f\n", IoU))
+cat(sprintf("Specificity:                      %.2f%%\n", Specificity * 100))
+
+cat("\n=== SAMPLE COUNTS ===\n")
+cat(sprintf("True Class 5 samples:             %d\n", support_class5))
+cat(sprintf("Total samples:                    %d\n", total_samples))
+cat(sprintf("Class 5 proportion:               %.2f%%\n", 
+            (support_class5/total_samples) * 100))
+
+cat("\n=== CONFUSION COUNTS ===\n")
+cat(sprintf("True Positives (TP):              %d\n", tp))
+cat(sprintf("False Positives (FP):             %d\n", fp))
+cat(sprintf("False Negatives (FN):             %d\n", fn))
+cat(sprintf("True Negatives (TN):              %d\n", tn))
+
+cat("\n=== OVERALL ===\n")
+cat(sprintf("Overall Accuracy:                 %.2f%%\n", OA * 100))
+```
+
+```{r, accuracy-figures}
+# Build the accuracy figures: a performance metrics bar chart, confusion matrix heatmap, variable importance plot, and per-class metrics chart
+
+# 1) Classification metrics
+metrics_df <- data.frame(
+  Metric = c("Recall", "Precision", "F1 Score", 
+             "IoU", "Specificity", "Overall\nAccuracy"),
+  Value = c(PA, UA, F1, IoU, Specificity, OA),
+  Type = c("Recall", "Precision", "F1", "IoU", "Specificity", "Overall")
+)
+
+# Create bar chart
+p1 <- ggplot(metrics_df, aes(x = Metric, y = Value, fill = Type)) +
+  geom_bar(stat = "identity", width = 0.7) +
+  geom_text(aes(label = percent(Value, accuracy = 0.1)), 
+            vjust = -0.5, size = 4, fontface = "bold") +
+  scale_fill_manual(values = c(
+    "Overall" = "#316CAC",
+    "F1" = "#4ABDE9",
+    "IoU" = "darkred",
+    "Precision" = "#0CA783",
+    "Recall" = "#A23B72",
+    "Specificity" = "#F5A53A"
+  )) +
+  scale_y_continuous(
+    labels = percent_format(accuracy = 1),
+    limits = c(0, 1.1),
+    breaks = seq(0, 1, 0.2)
+  ) +
+  labs(title = "Forest Cover Classification",
+       subtitle = "Performance Metrics",
+       y = "Score",
+       x = "") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 16, face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(size = 12, hjust = 0.5, colour = "grey40"),
+    axis.text.x = element_text(size = 10, face = "bold"),
+    axis.text.y = element_text(size = 10),
+    axis.title.y = element_text(size = 12, face = "bold"),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 10),
+    legend.position = "top",
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+# 2) Confusion matrix
+
+# Create full confusion matrix using all predictions and true labels
+conf_matrix_full <- table(Predicted = cv_predictions, Reference = cv_true)
+
+# Convert to dataframe for ggplot
+conf_df <- as.data.frame(conf_matrix_full)
+names(conf_df) <- c("Predicted", "Reference", "Count")
+
+# Convert to numeric for proper ordering
+conf_df$Predicted <- as.numeric(as.character(conf_df$Predicted))
+conf_df$Reference <- as.numeric(as.character(conf_df$Reference))
+
+# Add class names to dataframe
+conf_df$Predicted_Label <- class_labels[as.character(conf_df$Predicted)]
+conf_df$Reference_Label <- class_labels[as.character(conf_df$Reference)]
+
+# Create labels with counts
+conf_df$Label <- as.character(conf_df$Count)
+
+# Create factor levels in ascending order for diagonal alignment
+pred_levels <- class_labels[order(as.numeric(names(class_labels)))]
+ref_levels <- class_labels[order(as.numeric(names(class_labels)))]
+
+conf_df$Predicted_Label <- factor(conf_df$Predicted_Label, levels = pred_levels)
+conf_df$Reference_Label <- factor(conf_df$Reference_Label, levels = rev(ref_levels))
+
+# Determine text colour based on background (white text for dark, black for light)
+# Use a threshold to ensure good contrast
+conf_df$text_colour <- ifelse(conf_df$Count > median(conf_df$Count[conf_df$Count > 0]), "white", "black")
+
+# Replace 0 with a very small value for colour mapping, then override later
+conf_df$Count_for_fill <- ifelse(conf_df$Count == 0, 0, conf_df$Count)
+
+# Create heatmap
+p2 <- ggplot(conf_df, aes(x = Predicted_Label, y = Reference_Label, fill = Count_for_fill)) +
+  geom_tile(colour = "white", size = 0) +
+  geom_text(aes(label = Label, colour = text_colour), size = 4, fontface = "bold") +
+  scale_colour_identity() +
+  scale_fill_gradient(low = "white", high = "#316CAC",
+                      name = "Count",
+                      labels = scales::comma,
+                      trans = "log10",
+                      na.value = "white",
+                      guide = guide_colourbar(ticks = FALSE)) +
+  labs(title = "Confusion Matrix",
+       subtitle = paste0("Total Samples: ", format(total_samples, big.mark = ",")),
+       x = "Predicted Class",
+       y = "Reference Class") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "plain", hjust = 0.5),
+    plot.subtitle = element_text(size = 11, hjust = 0.5, colour = "grey40"),
+    axis.text.x = element_text(size = 9, face = "plain", angle = 45, hjust = 1),
+    axis.text.y = element_text(size = 9, face = "plain"),
+    axis.title = element_text(size = 12, face = "plain"),
+    legend.title = element_text(size = 10, face = "plain"),
+    legend.text = element_text(size = 9),
+    panel.grid = element_blank()
+  ) +
+  coord_fixed()
+
+# 3) Variable importance plot
+
+# Extract and tidy importance scores
+vi_df <- data.frame(
+  variable   = names(importance(final_model)),
+  importance = importance(final_model)
+) %>%
+  arrange(importance) %>%
+  mutate(variable = factor(variable, levels = variable))  # preserve order
+
+# Plot
+p3 <- ggplot(vi_df, aes(x = importance, y = variable)) +
+  geom_col(fill = "#2C7BB6", width = 0.7) +
+  geom_vline(xintercept = 0, linewidth = 0.4, colour = "grey40") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.05))) +
+  scale_y_discrete(labels = clean_labels) + # Maps internal names to clean names
+  labs(
+    x = "Mean decrease in Gini impurity",
+    y = NULL
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor   = element_blank(),
+    axis.text.y        = element_text(size = 9),
+    plot.title         = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle      = element_text(colour = "grey40", size = 9)
+  )
+
+# 4) Per-class metrics plot
+
+classes <- sort(unique(cv_true))
+
+metrics_list <- lapply(classes, function(cls) {
+  tp <- sum(cv_true == cls & cv_predictions == cls)
+  fp <- sum(cv_true != cls & cv_predictions == cls)
+  fn <- sum(cv_true == cls & cv_predictions != cls)
+  tn <- sum(cv_true != cls & cv_predictions != cls)
+
+  pa  <- tp / (tp + fn)
+  ua  <- tp / (tp + fp)
+  f1  <- ifelse((ua + pa) > 0, 2 * ua * pa / (ua + pa), 0)
+  iou <- tp / (tp + fp + fn)
+
+  data.frame(
+    class = as.character(cls),
+    PA    = pa,
+    UA    = ua,
+    F1    = f1,
+    IoU   = iou
+  )
+})
+
+metrics_df <- bind_rows(metrics_list) %>%
+  mutate(
+    label = dplyr::recode(class, !!!class_labels),
+    label = factor(label, levels = class_labels)   # meaningful order
+  ) %>%
+  pivot_longer(cols = c(PA, UA, F1, IoU),
+               names_to  = "metric",
+               values_to = "value") %>%
+  mutate(metric = factor(metric, levels = c("UA", "PA", "F1", "IoU")))
+
+# Palette: one colour per metric
+metric_colours <- c(
+  UA  = "#a6cee3",
+  PA  = "#1f78b4",
+  F1  = "#b2df8a",
+  IoU = "#33a02c"
+)
+
+p4 <- ggplot(metrics_df,
+                    aes(x = label, y = value, fill = metric)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  geom_hline(yintercept = c(0.5, 0.75, 1.0),
+             linetype = "dashed", linewidth = 0.3, colour = "grey60") +
+  scale_y_continuous(
+    limits = c(0, 1),
+    breaks = seq(0, 1, 0.25),
+    labels = scales::percent_format(accuracy = 1),
+    expand = expansion(mult = c(0, 0.02))
+  ) +
+  scale_fill_manual(
+    values = metric_colours,
+    labels = c("UA (precision)", "PA (recall)", "F1 score", "IoU")
+  ) +
+  labs(
+    title    = "Per-class accuracy metrics",
+    x        = NULL,
+    y        = NULL,
+    fill     = NULL
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor   = element_blank(),
+    legend.position    = "top",
+    legend.key.size    = unit(0.4, "cm"),
+    axis.text.x        = element_text(size = 10),
+    plot.title         = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle      = element_text(colour = "grey40", size = 9)
+  )
+
+# 5) Save
+ggsave(here("figures", "class5_metrics_bar.png"), p1, width = 8, height = 6, dpi = 600)
+ggsave(here("figures", "confusion_matrix.png"), p2, width = 6, height = 6, dpi = 600)
+ggsave(here("figures", "variable_importance.png"), p3, width = 8, height = 6, dpi = 600)
+ggsave(here("figures", "per_class_metrics.png"), p4, width = 8, height = 6, dpi = 600)
+```
+
+## 7.2 Random 80-20 split validation
+
+```{r, evaluate-accuracy-random}
+# Estimate the accuracy of the model with the best set of hyperparameters, using an independent random test set
+
+# 1) Read in independent points
+independent_points <- terra::vect(here("assets", "labels", "independent_validation.gpkg"))
+extracted_independent_point <- terra::extract(raster_image, independent_points, cells = TRUE, na.rm = TRUE, bind = TRUE, xy = TRUE)
+independent_test <- as.data.frame(extracted_independent_point)
+names(independent_test)[names(independent_test) == "lc_class"] <- "landcover" # Rename the lc_class field to landcover
+  
+# Get predictions on the test set
+pred_prob <- predict(final_model, data = independent_test)$predictions
+
+stopifnot(
+  "Probability matrix has no class colnames — is training_data$landcover a factor?" =
+    !is.null(colnames(pred_prob))
+)
+
+cv_predictions <- as.integer(colnames(pred_prob))[max.col(pred_prob, ties.method = "first")]
+cv_true        <- as.integer(as.character(independent_test$landcover))
+
+stopifnot(
+  "cv_predictions and cv_true must be the same length" =
+    length(cv_predictions) == length(cv_true)
+)
+
+# 2) Evaluate for class 5 specifically (forest)
+
+# Binary classification: Class 5 vs. Not Class 5
+true_class5 <- cv_true == 5
+pred_class5 <- cv_predictions == 5
+
+# Confusion matrix components for Class 5
+tp <- sum(true_class5 & pred_class5)   # True Positives
+fp <- sum(!true_class5 & pred_class5)  # False Positives
+fn <- sum(true_class5 & !pred_class5)  # False Negatives
+tn <- sum(!true_class5 & !pred_class5) # True Negatives
+
+# Total samples
+support_class5 <- sum(true_class5)
+total_samples <- length(cv_true)
+
+# 3) Calculate metrics
+
+# Producer's Accuracy (Recall/Sensitivity)
+PA <- tp / (tp + fn)
+
+# User's Accuracy (Precision)
+UA <- tp / (tp + fp)
+
+# F1 Score = 2 * (Precision * Recall) / (Precision + Recall)
+F1 <- 2 * (UA * PA) / (UA + PA)
+
+# IoU (Intersection over Union / Jaccard Index) 
+IoU <- tp / (tp + fp + fn)
+
+# Specificity = TN / (TN + FP)
+Specificity <- tn / (tn + fp)
+
+# Overall Accuracy
+OA <- (tp + tn) / (tp + tn + fp + fn) # total_samples
+
+# 4) Confusion matrix
+
+conf_matrix_class5 <- matrix(
+  c(tp, fn, fp, tn),
+  nrow = 2,
+  byrow = TRUE,
+  dimnames = list(
+    Reference = c("Class 5", "Not Class 5"),
+    Predicted = c("Class 5", "Not Class 5")
+  )
+)
+
+# 5) Print results
+
+cat("=== Confusion matrix (Class 5 vs Others) ===\n")
+print(conf_matrix_class5)
+
+cat("\n=== Class 5 metrics ===\n")
+cat(sprintf("Producer's Accuracy (Recall):    %.2f%% (%d/%d)\n", 
+            PA * 100, tp, tp + fn))
+cat(sprintf("User's Accuracy (Precision):     %.2f%% (%d/%d)\n", 
+            UA * 100, tp, tp + fp))
+cat(sprintf("F1 Score:                        %.4f\n", F1))
+cat(sprintf("IoU (Jaccard Index):             %.4f\n", IoU))
+cat(sprintf("Specificity:                     %.2f%%\n", Specificity * 100))
+
+cat("\n=== SAMPLE COUNTS ===\n")
+cat(sprintf("True Class 5 samples:            %d\n", support_class5))
+cat(sprintf("Total samples:                   %d\n", total_samples))
+cat(sprintf("Class 5 proportion:              %.2f%%\n", 
+            (support_class5/total_samples) * 100))
+
+cat("\n=== CONFUSION COUNTS ===\n")
+cat(sprintf("True Positives (TP):             %d\n", tp))
+cat(sprintf("False Positives (FP):            %d\n", fp))
+cat(sprintf("False Negatives (FN):            %d\n", fn))
+cat(sprintf("True Negatives (TN):             %d\n", tn))
+
+cat("\n=== OVERALL ===\n")
+cat(sprintf("Overall Accuracy:                %.2f%%\n", OA * 100))
+```
+
+```{r, accuracy-figures-random}
+# Build the same set of accuracy figures as above, but evaluated against the independent random validation set instead of the spatial CV folds.
+
+# 1) Classification metrics
+metrics_df <- data.frame(
+  Metric = c("Recall", "Precision", "F1 Score", 
+             "IoU", "Specificity", "Overall\nAccuracy"),
+  Value = c(PA, UA, F1, IoU, Specificity, OA),
+  Type = c("Recall", "Precision", "F1", "IoU", "Specificity", "Overall")
+)
+
+# Create bar chart
+p1 <- ggplot(metrics_df, aes(x = Metric, y = Value, fill = Type)) +
+  geom_bar(stat = "identity", width = 0.7) +
+  geom_text(aes(label = percent(Value, accuracy = 0.1)), 
+            vjust = -0.5, size = 4, fontface = "bold") +
+  scale_fill_manual(values = c(
+    "Overall" = "#316CAC",
+    "F1" = "#4ABDE9",
+    "IoU" = "darkred",
+    "Precision" = "#0CA783",
+    "Recall" = "#A23B72",
+    "Specificity" = "#F5A53A"
+  )) +
+  scale_y_continuous(
+    labels = percent_format(accuracy = 1),
+    limits = c(0, 1.1),
+    breaks = seq(0, 1, 0.2)
+  ) +
+  labs(title = "Forest Cover Classification",
+       subtitle = "Performance Metrics",
+       y = "Score",
+       x = "") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 16, face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(size = 12, hjust = 0.5, colour = "grey40"),
+    axis.text.x = element_text(size = 10, face = "bold"),
+    axis.text.y = element_text(size = 10),
+    axis.title.y = element_text(size = 12, face = "bold"),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 10),
+    legend.position = "top",
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+# 2) Confusion matrix
+
+# Create full confusion matrix using all predictions and true labels
+conf_matrix_full <- table(Predicted = cv_predictions, Reference = cv_true)
+
+# Convert to dataframe for ggplot
+conf_df <- as.data.frame(conf_matrix_full)
+names(conf_df) <- c("Predicted", "Reference", "Count")
+
+# Convert to numeric for proper ordering
+conf_df$Predicted <- as.numeric(as.character(conf_df$Predicted))
+conf_df$Reference <- as.numeric(as.character(conf_df$Reference))
+
+# Add class names to dataframe
+conf_df$Predicted_Label <- class_labels[as.character(conf_df$Predicted)]
+conf_df$Reference_Label <- class_labels[as.character(conf_df$Reference)]
+
+# Create labels with counts
+conf_df$Label <- as.character(conf_df$Count)
+
+# Create factor levels in ascending order for diagonal alignment
+pred_levels <- class_labels[order(as.numeric(names(class_labels)))]
+ref_levels <- class_labels[order(as.numeric(names(class_labels)))]
+
+conf_df$Predicted_Label <- factor(conf_df$Predicted_Label, levels = pred_levels)
+conf_df$Reference_Label <- factor(conf_df$Reference_Label, levels = rev(ref_levels))
+
+# Determine text colour based on background (white text for dark, black for light)
+# Use a threshold to ensure good contrast
+conf_df$text_colour <- ifelse(conf_df$Count > median(conf_df$Count[conf_df$Count > 0]), "white", "black")
+
+# Replace 0 with a very small value for colour mapping, then override later
+conf_df$Count_for_fill <- ifelse(conf_df$Count == 0, 0, conf_df$Count)
+
+# Create heatmap
+p2 <- ggplot(conf_df, aes(x = Predicted_Label, y = Reference_Label, fill = Count_for_fill)) +
+  geom_tile(colour = "white", size = 0) +
+  geom_text(aes(label = Label, colour = text_colour), size = 4, fontface = "bold") +
+  scale_colour_identity() +
+  scale_fill_gradient(low = "white", high = "#316CAC",
+                      name = "Count",
+                      labels = scales::comma,
+                      trans = "log10",
+                      na.value = "white",
+                      guide = guide_colourbar(ticks = FALSE)) +
+  labs(title = "Confusion Matrix",
+       subtitle = paste0("Total Samples: ", format(total_samples, big.mark = ",")),
+       x = "Predicted Class",
+       y = "Reference Class") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "plain", hjust = 0.5),
+    plot.subtitle = element_text(size = 11, hjust = 0.5, colour = "grey40"),
+    axis.text.x = element_text(size = 9, face = "plain", angle = 45, hjust = 1),
+    axis.text.y = element_text(size = 9, face = "plain"),
+    axis.title = element_text(size = 12, face = "plain"),
+    legend.title = element_text(size = 10, face = "plain"),
+    legend.text = element_text(size = 9),
+    panel.grid = element_blank()
+  ) +
+  coord_fixed()
+
+# 3) Per-class metrics plot
+
+classes <- sort(unique(cv_true))
+
+metrics_list <- lapply(classes, function(cls) {
+  tp <- sum(cv_true == cls & cv_predictions == cls)
+  fp <- sum(cv_true != cls & cv_predictions == cls)
+  fn <- sum(cv_true == cls & cv_predictions != cls)
+  tn <- sum(cv_true != cls & cv_predictions != cls)
+
+  pa  <- tp / (tp + fn)
+  ua  <- tp / (tp + fp)
+  f1  <- ifelse((ua + pa) > 0, 2 * ua * pa / (ua + pa), 0)
+  iou <- tp / (tp + fp + fn)
+
+  data.frame(
+    class = as.character(cls),
+    PA    = pa,
+    UA    = ua,
+    F1    = f1,
+    IoU   = iou
+  )
+})
+
+metrics_df <- bind_rows(metrics_list) %>%
+  mutate(
+    label = dplyr::recode(class, !!!class_labels),
+    label = factor(label, levels = class_labels)   # meaningful order
+  ) %>%
+  pivot_longer(cols = c(PA, UA, F1, IoU),
+               names_to  = "metric",
+               values_to = "value") %>%
+  mutate(metric = factor(metric, levels = c("UA", "PA", "F1", "IoU")))
+
+# Palette: one colour per metric
+metric_colours <- c(
+  UA  = "#a6cee3",
+  PA  = "#1f78b4",
+  F1  = "#b2df8a",
+  IoU = "#33a02c"
+)
+
+p3 <- ggplot(metrics_df,
+                    aes(x = label, y = value, fill = metric)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  geom_hline(yintercept = c(0.5, 0.75, 1.0),
+             linetype = "dashed", linewidth = 0.3, colour = "grey60") +
+  scale_y_continuous(
+    limits = c(0, 1),
+    breaks = seq(0, 1, 0.25),
+    labels = scales::percent_format(accuracy = 1),
+    expand = expansion(mult = c(0, 0.02))
+  ) +
+  scale_fill_manual(
+    values = metric_colours,
+    labels = c("UA (precision)", "PA (recall)", "F1 score", "IoU")
+  ) +
+  labs(
+    title    = "Per-class accuracy metrics",
+    x        = NULL,
+    y        = NULL,
+    fill     = NULL
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor   = element_blank(),
+    legend.position    = "top",
+    legend.key.size    = unit(0.4, "cm"),
+    axis.text.x        = element_text(size = 10),
+    plot.title         = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle      = element_text(colour = "grey40", size = 9)
+  )
+
+# 4) Save
+#ggsave(here("figures", "random_class5_metrics_bar.png"), p1, width = 8, height = 6, dpi = 600)
+ggsave(here("figures", "random_confusion_matrix.png"), p2, width = 6, height = 6, dpi = 600)
+ggsave(here("figures", "random_per_class_metrics.png"), p3, width = 8, height = 6, dpi = 600)
+```
+
+```{r, record-time}
+end_time <- Sys.time()
+elapsed_time <- end_time - start_time
+print(elapsed_time)
+```

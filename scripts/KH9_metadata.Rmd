@@ -1,0 +1,124 @@
+---
+title: "KH9_validation"
+author: "Jeremy Allen"
+date: "2026-01-23"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r, librairies}
+library(terra)
+library(sf)
+library(dplyr)
+library(here)
+library(knitr)
+library(kableExtra)
+```
+
+# 1) Metadata
+
+```{r, process-metadata}
+# 1) Load metadata
+metadata <- vect(here("stereo", "image_metadata.gpkg"))
+metadata_table <- as.data.frame(metadata)
+
+# 2) Creat Latex table
+metadata_latex <- metadata_table %>%
+  select(
+    `Entity ID`     = `Entity ID`,
+    `Date`          = `Acquisitio`,
+    `Camera`        = `Camera`,
+    `Resolution`    = `Camera Res`,
+    `UL lat.`       = `NW Corne_2`,
+    `UL lon.`       = `NW Corne_3`,
+    `UR lat.`       = `NE Corne_2`,
+    `UR lon.`       = `NE Corne_3`,
+    `LR lat.`       = `SE Corne_2`,
+    `LR lon.`       = `SE Corne_3`,
+    `LL lat.`       = `SW Corne_2`,
+    `LL lon.`       = `SW Corne_3`
+  ) %>%
+  mutate(across(c(`UL lat.`, `UL lon.`, `UR lat.`, `UR lon.`,
+                  `LR lat.`, `LR lon.`, `LL lat.`, `LL lon.`),
+                ~ round(as.numeric(.), 3)))
+
+tex_table <- metadata_latex %>%
+  kbl(
+    format   = "latex",
+    booktabs = TRUE,
+    align    = c("l", "c", "c", "c", rep("r", 8)),
+    caption  = "KH-9 HEXAGON imagery metadata for study area coverage",
+    label    = "tab:hexagon_metadata",
+    linesep  = ""
+  ) %>%
+  kable_styling(
+    latex_options = c("hold_position", "scale_down")
+  ) %>%
+  add_header_above(c(" " = 4,
+                     "Upper left" = 2,
+                     "Upper right" = 2,
+                     "Lower right" = 2,
+                     "Lower left" = 2)) %>%
+  footnote(
+    general       = "All images are black-and-white negative film (Generation 2, Film Type 6). Coordinates in decimal degrees from USGS EarthExplorer.",
+    general_title = ""
+  ) %>%
+  landscape()
+
+writeLines(tex_table, here("tables", "hexagon_metadata.tex")) # Write to file
+```
+
+
+# 2) Accuracy analysis
+
+```{r, load-aoi}
+metadata_union <- aggregate(metadata)
+metadata_project <- project(metadata_union, "EPSG:32642")
+AOI <- buffer(metadata_project, -10000)
+```
+
+```{r, sample}
+# Random sample
+pts <- spatSample(AOI, size = 100, method = "random")
+pts$point_n <- 1:nrow(pts)
+pts$image <- "ref"
+
+# Write vector to file
+writeVector(pts, here("assets", "KH9_validation.gpkg"), overwrite = FALSE)
+```
+
+```{r, distance}
+pts <- vect(here("assets", "KH9_validation.gpkg"))
+pts_df <- as.data.frame(pts, geom = "XY")
+distances <- pts_df %>%
+  group_by(point_n) %>%
+  summarise(
+    distance = sqrt((x[1] - x[2])^2 + (y[1] - y[2])^2)
+  ) %>% filter(!is.na(distance))
+  
+
+summary_stats <- data.frame(
+  mean = mean(distances$distance),
+  rmse   = sqrt(mean(distances$distance^2)),
+  sd = sd(distances$distance),
+  p25 = quantile(distances$distance, 0.25),
+  p75 = quantile(distances$distance, 0.75),
+  median = median(distances$distance),
+  min = min(distances$distance),
+  max = max(distances$distance)
+)
+
+print(summary_stats)
+```
+
+
+
+
+
+
+
+
+
