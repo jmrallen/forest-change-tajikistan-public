@@ -5,7 +5,7 @@
 # Land Tenure and Management Modify the Effect of Armed Conflict on Forests: Evidence from Central Asia
 
 ## Description 
-This is the code repository for the manuscript *Land Tenure and Management Modify the Effect of Armed Conflict on Forest Cover: Evidence from Central Asia* (in writing).
+This is the code repository for the manuscript *Land Tenure and Management Modify the Effect of Armed Conflict on Forest Cover: Evidence from Central Asia* (in review).
 
 ## Setup
 This implementation uses R 4.6.0, and Python 3.11.10. 
