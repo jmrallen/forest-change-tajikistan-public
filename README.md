@@ -2,7 +2,7 @@
   <img src="images/banner.jpg" width="6540" alt="Project Logo">
 </p>
 
-# Land Tenure and Management Modify the Effect of Armed Conflict on Forest Cover: Evidence from Central Asia
+# Land Tenure and Management Modify the Effect of Armed Conflict on Forests: Evidence from Central Asia
 
 ## Description 
 This is the code repository for the manuscript *Land Tenure and Management Modify the Effect of Armed Conflict on Forest Cover: Evidence from Central Asia* (in writing).
@@ -19,7 +19,7 @@ These steps run the empirical analysis pipeline (analysis.Rmd) on the pre-proces
 
 1) Clone the repository
 ```bash
-git clone https://github.com/jmrallen/forest-change-tajikistan.git
+git clone https://github.com/jmrallen/forest-change-tajikistan-public.git
 cd forest-change-tajikistan
 ```
 
