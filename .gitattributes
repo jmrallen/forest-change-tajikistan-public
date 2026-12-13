@@ -1,0 +1,7 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+
+# Shell scripts must keep LF endings so they run under bash/WSL
+*.sh text eol=lf
+
+*.Rmd linguist-detectable

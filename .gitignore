@@ -1,0 +1,12 @@
+scripts/slurm/
+
+# Auto-generated review/report docs — never commit these
+reviews/
+PRE_SUBMISSION_REVIEW_*.md
+QUICK_REVIEW_*.md
+code_review_report.md
+scripts/classification_review.md
+
+# R session artifacts
+.Rhistory
+.RData
