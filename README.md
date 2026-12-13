@@ -20,7 +20,7 @@ These steps run the empirical analysis pipeline (analysis.Rmd) on the pre-proces
 1) Clone the repository
 ```bash
 git clone https://github.com/jmrallen/forest-change-tajikistan-public.git
-cd forest-change-tajikistan
+cd forest-change-tajikistan-public
 ```
 
 2) Restore the pinned R package versions (installs renv itself if needed)
@@ -29,7 +29,7 @@ Rscript -e 'if (!requireNamespace("renv", quietly = TRUE)) install.packages("ren
 ```
 This reads renv.lock and installs every package (including synthdid, which is GitHub-only) at the exact version used for the paper.
 
-3) Ensure that `eval_gate` to `FALSE` so the pipeline skips the sections that build the panel from private/raw data, and instead reads it directly from ./assets/panel.rds. This is the default.
+3) Ensure that `eval_gate` is set to `FALSE` so the pipeline skips the sections that build the panel from private/raw data, and instead reads it directly from ./assets/panel.rds. This is the default.
 
 4) Render the notebook from the command line
 ```bash
@@ -56,7 +56,7 @@ The tenure data collected from the field survey is sensitive, and in order to ma
 #### KH9_ortho.sh
 To run:
 ```bash
-cd forest-change-tajikistan/stereo
+cd forest-change-tajikistan-public/stereo
 ```
 Unzip the image files (forward/aft_sub16.tif) in the the new root, then:
 ```bash
