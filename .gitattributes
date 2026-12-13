@@ -4,4 +4,5 @@
 # Shell scripts must keep LF endings so they run under bash/WSL
 *.sh text eol=lf
 
+*.Rmd linguist-detectable=true
 *.Rmd linguist-detectable
