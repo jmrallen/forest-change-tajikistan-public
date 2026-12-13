@@ -4,5 +4,6 @@
 # Shell scripts must keep LF endings so they run under bash/WSL
 *.sh text eol=lf
 
-*.Rmd linguist-detectable=true
-*.Rmd linguist-detectable
+# Count R Markdown in GitHub's language bar; don't count the renv bootstrap as project code
+*.Rmd linguist-detectable=true linguist-language=RMarkdown
+renv/** linguist-vendored
