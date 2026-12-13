@@ -46,7 +46,7 @@ library(cowplot) # For get_legend()/plot_grid() in the robustness panel
 
 ```{r, working-directory}
 wd <- here() # Root folder (GitHub)
-eval_gate <- TRUE # Set to FALSE for remote replication
+eval_gate <- FALSE # Set to FALSE for remote replication
 # Define gate function
 run_if <- function(expr, gate = eval_gate) {
   if (gate) {
